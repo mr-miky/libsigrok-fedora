@@ -1,11 +1,14 @@
 Name:           libsigrok
 Version:        0.5.2
-Release:        3%{?dist}
+Release:        4%{?dist}
 Summary:        Basic hardware access drivers for logic analyzers
 # Combined GPLv3+ and GPLv2+ and BSD
 License:        GPLv3+
 URL:            http://www.sigrok.org/
 Source0:        http://sigrok.org/download/source/libsigrok/%{name}-%{version}.tar.gz
+# https://bugzilla.redhat.com/show_bug.cgi?id=1877485
+# https://sigrok.org/gitweb/?p=libsigrok.git;a=commit;h=3decd3b1f0cbb3a035f72e9eade42279d0507b89
+Patch0:         libsigrok-0.5.2-lto.patch
 
 BuildRequires:  gcc-c++
 BuildRequires:  glib2-devel
@@ -60,7 +63,7 @@ with %{name}.
 
 
 %prep
-%setup -q
+%autosetup -p1
 # Upstream thinks it's a good idea to have two udev files. We disagree.
 sed -e 's/ENV{ID_SIGROK}="1"/TAG+="uaccess"/g' contrib/60-libsigrok.rules -i
 
@@ -86,8 +89,6 @@ install -D -p -m 0644 contrib/60-libsigrok.rules %{buildroot}%{_udevrulesdir}/60
 
 find %{buildroot} -name '*.la' -exec rm -f {} ';'
 
-%ldconfig_scriptlets
-%ldconfig_scriptlets cxx
 
 %files
 %doc README README.devices NEWS COPYING
@@ -117,6 +118,9 @@ find %{buildroot} -name '*.la' -exec rm -f {} ';'
 
 
 %changelog
+* Thu Nov 05 2020 Dan Horák <dan[at]danny.cz> - 0.5.2-4
+- fix build with LTO (#1877485)
+
 * Tue Jul 28 2020 Fedora Release Engineering <releng@fedoraproject.org> - 0.5.2-3
 - Rebuilt for https://fedoraproject.org/wiki/Fedora_33_Mass_Rebuild
 
