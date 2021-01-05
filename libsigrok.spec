@@ -23,6 +23,7 @@ BuildRequires:  doxygen
 BuildRequires:  graphviz
 BuildRequires:  libtool
 BuildRequires:  libtirpc-devel
+BuildRequires: make
 
 %description
 %{name} is a shared library written in C which provides the basic API
