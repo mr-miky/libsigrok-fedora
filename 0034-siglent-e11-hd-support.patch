@@ -1,0 +1,452 @@
+diff --git a/contrib/60-libsigrok.rules b/contrib/60-libsigrok.rules
+index 977020c..f383b43 100644
+--- a/contrib/60-libsigrok.rules
++++ b/contrib/60-libsigrok.rules
+@@ -239,6 +239,8 @@ ATTRS{idVendor}=="21a9", ATTRS{idProduct}=="1006", ENV{ID_SIGROK}="1"
+ # Siglent USBTMC devices.
+ # Teledyne Test Tools T3DSO1204
+ ATTRS{idVendor}=="f4ec", ATTRS{idProduct}=="1006", ENV{ID_SIGROK}="1"
++# Siglent SDS1000X HD
++ATTRS{idVendor}=="f4ec", ATTRS{idProduct}=="1015", ENV{ID_SIGROK}="1"
+ # f4ec:ee3a: E.g. SDS1052DL+ scope
+ # f4ec:ee38: E.g. SDS1104X-E scope
+ # f4ed:ee3a: E.g. SDS1202X-E scope or SDG1010 waveform generator
+diff --git a/src/hardware/siglent-sds/api.c b/src/hardware/siglent-sds/api.c
+index d5da604..fdc3802 100644
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -54,6 +54,19 @@ static const uint32_t devopts[] = {
+ 	SR_CONF_AVG_SAMPLES | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+ };
+ 
++/* HD01: stopped-record readout only; do not advertise unimplemented settings. */
++static const uint32_t e11_devopts[] = {
++	SR_CONF_SAMPLERATE | SR_CONF_GET,
++	SR_CONF_LIMIT_FRAMES | SR_CONF_GET | SR_CONF_SET,
++	SR_CONF_TIMEBASE | SR_CONF_GET | SR_CONF_LIST,
++	SR_CONF_NUM_HDIV | SR_CONF_GET,
++};
++
++static const uint32_t e11_cgopts[] = {
++	SR_CONF_VDIV | SR_CONF_GET | SR_CONF_LIST,
++	SR_CONF_PROBE_FACTOR | SR_CONF_GET | SR_CONF_LIST,
++};
++
+ static const uint32_t devopts_cg_analog[] = {
+ 	SR_CONF_NUM_VDIV | SR_CONF_GET,
+ 	SR_CONF_VDIV | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+@@ -171,6 +184,7 @@ enum series {
+ 	SDS1000XP,
+ 	SDS1000XE,
+ 	SDS2000X,
++	SDS1000XHD,
+ };
+ 
+ /* short name, full name */
+@@ -182,6 +196,10 @@ static const struct siglent_sds_vendor supported_vendors[] = {
+ /* vendor, series, protocol, max timebase, min vdiv, number of horizontal divs,
+  * number of vertical divs, live waveform samples, memory buffer samples */
+ static const struct siglent_sds_series supported_series[] = {
++	/* PR #245: 10 horizontal divisions, 8 vertical, 30 codes/div in BYTE mode.
++	 * HD01 deliberately limits individual records to 1 Mpoint. */
++	[SDS1000XHD] = {VENDOR(SIGLENT), "SDS1000XHD", E11,
++		{ 100, 1 }, { 1, 1000 }, 10, 8, 1000000},
+ 	[SDS1000CML] = {VENDOR(SIGLENT), "SDS1000CML", NON_SPO_MODEL,
+ 		{ 50, 1 }, { 2, 1000 }, 18, 8, 1400363},
+ 	[SDS1000CNL] = {VENDOR(SIGLENT), "SDS1000CNL", NON_SPO_MODEL,
+@@ -201,6 +219,8 @@ static const struct siglent_sds_series supported_series[] = {
+ #define SERIES(x) &supported_series[x]
+ /* series, model, min timebase, analog channels, digital */
+ static const struct siglent_sds_model supported_models[] = {
++	/* Expose analog only until the digital protocol has been validated. */
++	{ SERIES(SDS1000XHD), "SDS1204X HD", { 1, 1000000000 }, 4, FALSE, 0 },
+ 	{ SERIES(SDS1000CML), "SDS1152CML", { 20, 1000000000 }, 2, FALSE, 0 },
+ 	{ SERIES(SDS1000CML), "SDS1102CML", { 10, 1000000000 }, 2, FALSE, 0 },
+ 	{ SERIES(SDS1000CML), "SDS1072CML", { 5, 1000000000 }, 2, FALSE, 0 },
+@@ -374,8 +394,11 @@ static int dev_open(struct sr_dev_inst *sdi)
+ 		return SR_ERR;
+ 	}
+ 
+-	if ((ret = siglent_sds_get_dev_cfg(sdi)) < 0) {
++	if ((ret = (((struct dev_context *)sdi->priv)->model->series->protocol == E11 ?
++		siglent_e11_read_config(sdi) : siglent_sds_get_dev_cfg(sdi))) < 0) {
+ 		sr_err("Failed to get device config: %s.", sr_strerror(ret));
++		if (((struct dev_context *)sdi->priv)->model->series->protocol == E11)
++			sr_scpi_close(scpi);
+ 		return SR_ERR;
+ 	}
+ 
+@@ -403,6 +426,12 @@ static int config_get(uint32_t key, GVariant **data,
+ 
+ 	devc = sdi->priv;
+ 
++	if (devc->model->series->protocol == E11 &&
++			key != SR_CONF_SAMPLERATE && key != SR_CONF_LIMIT_FRAMES &&
++			key != SR_CONF_TIMEBASE && key != SR_CONF_NUM_HDIV &&
++			key != SR_CONF_VDIV && key != SR_CONF_PROBE_FACTOR)
++		return SR_ERR_NA;
++
+ 	/* If a channel group is specified, it must be a valid one. */
+ 	if (cg && !g_slist_find(sdi->channel_groups, cg)) {
+ 		sr_err("Invalid channel group specified.");
+@@ -553,6 +582,12 @@ static int config_set(uint32_t key, GVariant *data,
+ 		return SR_ERR;
+ 	}
+ 
++	if (devc->model->series->protocol == E11) {
++		if (key != SR_CONF_LIMIT_FRAMES)
++			return SR_ERR_NA;
++		if (g_variant_get_uint64(data) != 1)
++			return SR_ERR_ARG;
++	}
+ 	ret = SR_OK;
+ 	switch (key) {
+ 	case SR_CONF_LIMIT_FRAMES:
+@@ -714,6 +749,20 @@ static int config_list(uint32_t key, GVariant **data,
+ 
+ 	devc = (sdi) ? sdi->priv : NULL;
+ 
++	if (devc && devc->model->series->protocol == E11) {
++		if (key == SR_CONF_DEVICE_OPTIONS) {
++			if (!cg)
++				return STD_CONFIG_LIST(key, data, sdi, cg, scanopts, drvopts, e11_devopts);
++			if (std_cg_idx(cg, devc->analog_groups, devc->model->analog_channels) < 0)
++				return SR_ERR_ARG;
++			*data = std_gvar_array_u32(ARRAY_AND_SIZE(e11_cgopts));
++			return SR_OK;
++		}
++		if (key != SR_CONF_SCAN_OPTIONS && key != SR_CONF_TIMEBASE &&
++				key != SR_CONF_VDIV && key != SR_CONF_PROBE_FACTOR &&
++				key != SR_CONF_NUM_HDIV)
++			return SR_ERR_NA;
++	}
+ 	switch (key) {
+ 	case SR_CONF_SCAN_OPTIONS:
+ 	case SR_CONF_DEVICE_OPTIONS:
+@@ -773,6 +822,7 @@ static int config_list(uint32_t key, GVariant **data,
+ 			return SR_ERR_ARG;
+ 		switch (devc->model->series->protocol) {
+ 		/* TODO: Check what must be done here for the data source buffer sizes. */
++		case E11:
+ 		case NON_SPO_MODEL:
+ 			*data = g_variant_new_strv(data_sources, ARRAY_SIZE(data_sources) - 1);
+ 			break;
+@@ -1032,6 +1082,9 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
+ 	scpi = sdi->conn;
+ 	devc = sdi->priv;
+ 
++	if (devc->model->series->protocol == E11)
++		return siglent_e11_start(sdi);
++
+ 	devc->num_frames = 0;
+ 	some_digital = FALSE;
+ 
+@@ -1171,6 +1224,9 @@ static int dev_acquisition_stop(struct sr_dev_inst *sdi)
+ 
+ 	devc = sdi->priv;
+ 
++	if (devc->model->series->protocol == E11)
++		return siglent_e11_stop(sdi);
++
+ 	std_session_send_df_end(sdi);
+ 
+ 	g_slist_free(devc->enabled_channels);
+diff --git a/src/hardware/siglent-sds/protocol.c b/src/hardware/siglent-sds/protocol.c
+index d3dba65..9a1b357 100644
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -262,6 +262,8 @@ SR_PRIV int siglent_sds_capture_start(const struct sr_dev_inst *sdi)
+ 			siglent_sds_set_wait_event(devc, WAIT_STOP);
+ 		}
+ 		break;
++	case E11:
++		return SR_ERR_NA;
+ 	case ESERIES:
+ 		if (devc->data_source == DATA_SOURCE_SCREEN) {
+ 			char *buf;
+@@ -357,6 +359,8 @@ SR_PRIV int siglent_sds_channel_start(const struct sr_dev_inst *sdi)
+ 			return SR_ERR;
+ 		siglent_sds_set_wait_event(devc, WAIT_NONE);
+ 		break;
++	case E11:
++		return SR_ERR_NA;
+ 	case ESERIES:
+ 		if (ch->type == SR_CHANNEL_ANALOG) {
+ 			if (sr_scpi_send(sdi->conn, "C%d:WF? ALL",
+@@ -806,6 +810,8 @@ SR_PRIV int siglent_sds_receive(int fd, int revents, void *cb_data)
+ 				if (sr_scpi_read_begin(scpi) != SR_OK)
+ 					return TRUE;
+ 				break;
++			case E11:
++				return TRUE;
+ 			case ESERIES:
+ 				/* The USBTMC read was already started by channel_start(). */
+ 				wait = ((devc->timebase * devc->model->series->num_horizontal_divs) * 100000);
+@@ -1407,6 +1413,8 @@ SR_PRIV int siglent_sds_get_dev_cfg_horizontal(const struct sr_dev_inst *sdi)
+ 		g_free(sample_points_string);
+ 		devc->memory_depth_analog = samplerate_scope;
+ 		break;
++	case E11:
++		return SR_ERR_NA;
+ 	case ESERIES:
+ 		if (sr_scpi_get_float(sdi->conn, "SANU? C1", &fvalue) != SR_OK)
+ 			return SR_ERR;
+@@ -1463,3 +1471,227 @@ SR_PRIV int siglent_sds_get_dev_cfg_horizontal(const struct sr_dev_inst *sdi)
+ 
+ 	return SR_OK;
+ }
++
++/* E11 HD01: stopped analog record, based on the waveform commands and
++ * BYTE scaling in Frederic Borry's libsigrok PR #245 (aa9b2184).
++ * Keep the legacy acquisition state machine and transports untouched. */
++static int e11_channel_float(const struct sr_dev_inst *sdi, unsigned int i,
++		const char *query, float *value)
++{
++	char cmd[32];
++	g_snprintf(cmd, sizeof(cmd), "C%u:%s?", i + 1, query);
++	return sr_scpi_get_float(sdi->conn, cmd, value);
++}
++
++static int e11_read_rate(const struct sr_dev_inst *sdi)
++{
++	struct dev_context *devc = sdi->priv;
++	double rate;
++	if (sr_scpi_get_double(sdi->conn, "ACQ:SRAT?", &rate) != SR_OK ||
++			!isfinite(rate) || rate < 1 || rate > 1e12)
++		return SR_ERR_DATA;
++	devc->samplerate = (uint64_t) (rate + 0.5);
++	return SR_OK;
++}
++
++SR_PRIV int siglent_e11_read_config(const struct sr_dev_inst *sdi)
++{
++	struct dev_context *devc = sdi->priv;
++	struct sr_channel *ch;
++	char cmd[32];
++	unsigned int i;
++
++	if (sr_scpi_get_float(sdi->conn, "TDIV?", &devc->timebase) != SR_OK ||
++			!isfinite(devc->timebase) || devc->timebase <= 0)
++		return SR_ERR_DATA;
++	for (i = 0; i < devc->model->analog_channels; i++) {
++		g_snprintf(cmd, sizeof(cmd), "C%u:TRA?", i + 1);
++		if (sr_scpi_get_bool(sdi->conn, cmd, &devc->analog_channels[i]) != SR_OK ||
++				e11_channel_float(sdi, i, "VDIV", &devc->vdiv[i]) != SR_OK ||
++				e11_channel_float(sdi, i, "OFST", &devc->vert_offset[i]) != SR_OK ||
++				e11_channel_float(sdi, i, "ATTN", &devc->attenuation[i]) != SR_OK)
++			return SR_ERR;
++		if (!isfinite(devc->vdiv[i]) || devc->vdiv[i] <= 0 ||
++				!isfinite(devc->vert_offset[i]) ||
++				!isfinite(devc->attenuation[i]) || devc->attenuation[i] < 1 ||
++				devc->attenuation[i] > 1e9)
++			return SR_ERR_DATA;
++		ch = g_slist_nth_data(sdi->channels, i);
++		ch->enabled = devc->analog_channels[i];
++	}
++	return e11_read_rate(sdi);
++}
++
++static int e11_expect(const struct sr_dev_inst *sdi, const char *cmd,
++		const char *expected)
++{
++	char *response = NULL;
++	int ret = sr_scpi_get_string(sdi->conn, cmd, &response);
++	if (ret == SR_OK && response &&
++			!g_ascii_strcasecmp(g_strstrip(response), expected)) {
++		g_free(response);
++		return SR_OK;
++	}
++	sr_err("E11 %s: expected %s, received %s.", cmd, expected,
++		response ? response : "(no response)");
++	g_free(response);
++	return SR_ERR_DATA;
++}
++
++/* Read a definite-length SCPI BYTE block. PR #245 expects LF LF after
++ * WAV:DATA?. Enforce that framing rather than guessing or padding. */
++static int e11_read_record(const struct sr_dev_inst *sdi)
++{
++	struct dev_context *devc = sdi->priv;
++	struct sr_scpi_dev_inst *scpi = sdi->conn;
++	char prefix[2], digits[9], tail[2];
++	unsigned int i, ndigits, count = 0;
++
++	if (sr_scpi_send(scpi, "WAV:DATA?") != SR_OK ||
++			sr_scpi_read_begin(scpi) != SR_OK ||
++			t3dso_read_exact(scpi, prefix, sizeof(prefix)) != SR_OK)
++		return SR_ERR;
++	if (prefix[0] != '#' || prefix[1] < '1' || prefix[1] > '9') {
++		sr_err("E11 invalid block prefix: %02x %02x.",
++			(unsigned char)prefix[0], (unsigned char)prefix[1]);
++		return SR_ERR_DATA;
++	}
++	ndigits = prefix[1] - '0';
++	if (t3dso_read_exact(scpi, digits, ndigits) != SR_OK)
++		return SR_ERR;
++	for (i = 0; i < ndigits; i++) {
++		if (digits[i] < '0' || digits[i] > '9')
++			return SR_ERR_DATA;
++		count = count * 10 + digits[i] - '0';
++	}
++	sr_dbg("E11 BYTE block: %u bytes, expected %" PRIu64 ".", count,
++		devc->num_samples);
++	if (count != devc->num_samples || count > (unsigned int)devc->model->series->buffer_samples)
++		return SR_ERR_DATA;
++	if (t3dso_read_exact(scpi, (char *)devc->buffer, count) != SR_OK ||
++			t3dso_read_exact(scpi, tail, sizeof(tail)) != SR_OK)
++		return SR_ERR;
++	if (tail[0] != '\n' || tail[1] != '\n' ||
++			(scpi->transport != SCPI_TRANSPORT_RAW_TCP && !sr_scpi_read_complete(scpi))) {
++		sr_err("E11 invalid or incomplete block trailer: %02x %02x.",
++			(unsigned char)tail[0], (unsigned char)tail[1]);
++		return SR_ERR_DATA;
++	}
++	return SR_OK;
++}
++
++SR_PRIV int siglent_e11_stop(struct sr_dev_inst *sdi)
++{
++	struct dev_context *devc = sdi->priv;
++	if (!devc->e11_active)
++		return SR_OK;
++	devc->e11_active = FALSE;
++	devc->e11_channel = NULL;
++	std_session_send_df_end(sdi);
++	sr_scpi_source_remove(sdi->session, sdi->conn);
++	return SR_OK;
++}
++
++static int e11_receive(int fd, int revents, void *cb_data)
++{
++	struct sr_dev_inst *sdi = cb_data;
++	struct dev_context *devc = sdi->priv;
++	struct sr_datafeed_packet packet;
++	struct sr_datafeed_analog analog;
++	struct sr_analog_encoding encoding;
++	struct sr_analog_meaning meaning;
++	struct sr_analog_spec spec;
++	struct sr_channel *ch = devc->e11_channel;
++	uint64_t i;
++	(void)fd;
++	(void)revents;
++	if (!devc->e11_active || !ch)
++		return TRUE;
++	if (e11_read_record(sdi) != SR_OK) {
++		sr_err("E11 transfer failed; no waveform published. Reconnect before retrying.");
++		siglent_e11_stop(sdi);
++		return TRUE;
++	}
++	for (i = 0; i < devc->num_samples; i++)
++		devc->data[i] = devc->vdiv[ch->index] *
++			((int8_t)devc->buffer[i] / 30.0f) - devc->vert_offset[ch->index];
++	packet.type = SR_DF_FRAME_BEGIN;
++	packet.payload = NULL;
++	sr_session_send(sdi, &packet);
++	sr_analog_init(&analog, &encoding, &meaning, &spec, 6);
++	meaning.channels = g_slist_append(NULL, ch);
++	meaning.mq = SR_MQ_VOLTAGE;
++	meaning.unit = SR_UNIT_VOLT;
++	meaning.mqflags = 0;
++	analog.num_samples = devc->num_samples;
++	analog.data = devc->data;
++	packet.type = SR_DF_ANALOG;
++	packet.payload = &analog;
++	sr_session_send(sdi, &packet);
++	g_slist_free(meaning.channels);
++	packet.type = SR_DF_FRAME_END;
++	packet.payload = NULL;
++	sr_session_send(sdi, &packet);
++	siglent_e11_stop(sdi);
++	return TRUE;
++}
++
++SR_PRIV int siglent_e11_start(const struct sr_dev_inst *sdi)
++{
++	struct dev_context *devc = sdi->priv;
++	struct sr_channel *ch = NULL, *candidate;
++	GSList *l;
++	double points;
++	int max_points;
++	char cmd[32];
++	gboolean enabled;
++
++	if (devc->e11_active || devc->limit_frames != 1)
++		return SR_ERR_ARG;
++	for (l = sdi->channels; l; l = l->next) {
++		candidate = l->data;
++		if (!candidate->enabled)
++			continue;
++		if (ch || candidate->type != SR_CHANNEL_ANALOG)
++			goto invalid;
++		ch = candidate;
++	}
++	if (!ch)
++		goto invalid;
++	/* Never force STOP: user must have captured the record first. */
++	if (e11_expect(sdi, "TRIG:STAT?", "STOP") != SR_OK)
++		return SR_ERR;
++	g_snprintf(cmd, sizeof(cmd), "C%d:TRA?", ch->index + 1);
++	if (sr_scpi_get_bool(sdi->conn, cmd, &enabled) != SR_OK || !enabled)
++		return SR_ERR_ARG;
++	if (e11_channel_float(sdi, ch->index, "VDIV", &devc->vdiv[ch->index]) != SR_OK ||
++			e11_channel_float(sdi, ch->index, "OFST", &devc->vert_offset[ch->index]) != SR_OK ||
++			!isfinite(devc->vdiv[ch->index]) || devc->vdiv[ch->index] <= 0 ||
++			!isfinite(devc->vert_offset[ch->index]) || e11_read_rate(sdi) != SR_OK)
++		return SR_ERR_DATA;
++	if (sr_scpi_get_double(sdi->conn, "ACQ:POIN?", &points) != SR_OK ||
++			!isfinite(points) || points < 1 || points > devc->model->series->buffer_samples ||
++			floor(points) != points ||
++			sr_scpi_get_int(sdi->conn, "WAV:MAXP?", &max_points) != SR_OK ||
++			max_points < points) {
++		sr_err("E11 HD01 requires a record of at most 1 Mpoint and one waveform block.");
++		return SR_ERR_DATA;
++	}
++	devc->num_samples = (uint64_t)points;
++	if (sr_scpi_send(sdi->conn, "WAV:SOUR C%d", ch->index + 1) != SR_OK ||
++			sr_scpi_send(sdi->conn, "WAV:WIDT BYTE") != SR_OK ||
++			e11_expect(sdi, "WAV:WIDT?", "BYTE") != SR_OK ||
++			sr_scpi_send(sdi->conn, "WAV:STAR 0") != SR_OK ||
++			sr_scpi_send(sdi->conn, "WAV:POIN %u", (unsigned int)points) != SR_OK)
++		return SR_ERR;
++	if (sr_scpi_source_add(sdi->session, sdi->conn, G_IO_IN, 10,
++			e11_receive, (void *)sdi) != SR_OK)
++		return SR_ERR;
++	devc->e11_channel = ch;
++	devc->e11_active = TRUE;
++	std_session_send_df_header(sdi);
++	return SR_OK;
++invalid:
++	sr_err("E11 HD01 requires exactly one enabled analog channel.");
++	return SR_ERR_ARG;
++}
+diff --git a/src/hardware/siglent-sds/protocol.h b/src/hardware/siglent-sds/protocol.h
+index 902c5db..1faf9ae 100644
+--- a/src/hardware/siglent-sds/protocol.h
++++ b/src/hardware/siglent-sds/protocol.h
+@@ -49,6 +49,7 @@ enum protocol_version {
+ 	SPO_MODEL,
+ 	NON_SPO_MODEL,
+ 	ESERIES,
++	E11, /* Siglent Programming Guide EN11; isolated HD path. */
+ };
+ 
+ enum data_source {
+@@ -153,6 +154,9 @@ struct dev_context {
+ 	unsigned char *buffer;
+ 	float *data;
+ 	GArray *dig_buffer;
++	/* HD01 stopped-record acquisition state. */
++	gboolean e11_active;
++	struct sr_channel *e11_channel;
+ };
+ 
+ SR_PRIV int siglent_sds_config_set(const struct sr_dev_inst *sdi,
+@@ -164,4 +168,8 @@ SR_PRIV int siglent_sds_get_dev_cfg(const struct sr_dev_inst *sdi);
+ SR_PRIV int siglent_sds_get_dev_cfg_vertical(const struct sr_dev_inst *sdi);
+ SR_PRIV int siglent_sds_get_dev_cfg_horizontal(const struct sr_dev_inst *sdi);
+ 
++SR_PRIV int siglent_e11_read_config(const struct sr_dev_inst *sdi);
++SR_PRIV int siglent_e11_start(const struct sr_dev_inst *sdi);
++SR_PRIV int siglent_e11_stop(struct sr_dev_inst *sdi);
++
+ #endif
