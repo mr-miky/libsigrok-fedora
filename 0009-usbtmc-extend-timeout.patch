@@ -1,0 +1,5 @@
+--- a/src/scpi/scpi_usbtmc_libusb.c
++++ b/src/scpi/scpi_usbtmc_libusb.c
+@@ -1 +1 @@
+-#define TRANSFER_TIMEOUT 1000
++#define TRANSFER_TIMEOUT 5000

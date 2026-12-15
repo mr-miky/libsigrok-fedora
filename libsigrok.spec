@@ -1,6 +1,6 @@
 Name:           libsigrok
 Version:        0.5.2
-Release:        17.3.t3dso%{?dist}
+Release:        17.14.t3dso%{?dist}
 Summary:        Basic hardware access drivers for logic analyzers
 # Combined GPLv3+ and GPLv2+ and BSD
 # Automatically converted from old format: GPLv3+ - review is highly recommended.
@@ -14,6 +14,12 @@ Patch1:         0001-t3dso1204-model.patch
 Patch2:         0002-t3dso1204-udev.patch
 Patch3:         0003-fix-digital-transfer.patch
 Patch4:         0004-t3dso-dat2-full-record.patch
+Patch5:         0005-t3dso-digital-polling.patch
+Patch6:         0006-t3dso-digital-inr-events.patch
+Patch7:         0007-usbtmc-validate-header.patch
+Patch8:         0008-usbtmc-retry-empty-bulkin.patch
+Patch9:         0009-usbtmc-extend-timeout.patch
+Patch10:        0010-usbtmc-retry-empty-continuation.patch
 
 BuildRequires:  gcc-c++
 BuildRequires:  glib2-devel
@@ -124,6 +130,13 @@ find %{buildroot} -name '*.la' -exec rm -f {} ';'
 
 
 %changelog
+* Tue Dec 15 2026 Michele - 0.5.2-17.5.t3dso
+- Poll read-to-clear INR events and require new acquisition before digital DAT2.
+- Stop acquisition if starting the next digital frame fails.
+
+* Tue Dec 15 2026 Michele - 0.5.2-17.4.t3dso
+- Reduce T3DSO1204 digital-only acquisition polling interval to 20 ms.
+
 * Tue Dec 15 2026 Michele - 0.5.2-17.3.t3dso
 - Request full digital record and validate T3DSO DAT2 framing.
 - Correct post-trigger delay units.

@@ -1,0 +1,30 @@
+From e2283318c1f34cd9a1933b88aef1b93f9782cf11 Mon Sep 17 00:00:00 2001
+From: Andy Lutomirski <luto@kernel.org>
+Date: Sat, 13 Jun 2020 15:32:36 -0700
+Subject: [PATCH] scpi_usbtmc_libusb: Check that bulk in requests read the
+ entire header
+
+The Rigol DS1054Z sometimes returns zero bytes in response to a bulk in
+request.  sigrok ends up reading out of bounds and failing ungracefully
+when this happens.  Check that libusb returned a full USBTMC header and
+fail gracefully if it did not.
+---
+ src/scpi/scpi_usbtmc_libusb.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/scpi/scpi_usbtmc_libusb.c b/src/scpi/scpi_usbtmc_libusb.c
+index d45d1f4c8..c8bcd0dc4 100644
+--- a/src/scpi/scpi_usbtmc_libusb.c
++++ b/src/scpi/scpi_usbtmc_libusb.c
+@@ -534,6 +534,11 @@ static int scpi_usbtmc_bulkin_start(struct scpi_usbtmc_libusb *uscpi,
+ 		return SR_ERR;
+ 	}
+ 
++	if (transferred < USBTMC_BULK_HEADER_SIZE) {
++		sr_err("USBTMC bulk in returned too little data: %d/%d bytes\n", transferred, size);
++		return SR_ERR;
++	}
++
+ 	if (usbtmc_bulk_in_header_read(data, msg_id, uscpi->bTag, &message_size,
+ 	                               transfer_attributes) != SR_OK) {
+ 		sr_err("USBTMC invalid bulk in header.");

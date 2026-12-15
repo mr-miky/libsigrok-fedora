@@ -1,0 +1,18 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -890,7 +890,14 @@
+ 		break;
+ 	}
+ 
+-	sr_scpi_source_add(sdi->session, scpi, G_IO_IN, 7000,
++	/* Digital capture advances without pending SCPI input between states.
++	 * Poll promptly instead of waiting seven seconds for each transition.
++	 * Keep the original interval for analog capture and other models.
++	 */
++	sr_scpi_source_add(sdi->session, scpi, G_IO_IN,
++		(!strcmp(devc->model->name, "T3DSO1204") && some_digital &&
++		 ((struct sr_channel *)devc->enabled_channels->data)->type == SR_CHANNEL_LOGIC)
++		 ? 20 : 7000,
+ 		siglent_sds_receive, (void *) sdi);
+ 
+ 	std_session_send_df_header(sdi);

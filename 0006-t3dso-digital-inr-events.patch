@@ -1,0 +1,102 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -47,6 +47,48 @@
+ 	}
+ }
+ 
++/* Match the digital-only T3DSO screen acquisition path (20 ms polling). */
++static gboolean t3dso_digital_screen(const struct dev_context *devc)
++{
++	return !strcmp(devc->model->name, "T3DSO1204") &&
++		devc->data_source == DATA_SOURCE_SCREEN && devc->enabled_channels &&
++		((struct sr_channel *)devc->enabled_channels->data)->type == SR_CHANNEL_LOGIC;
++}
++
++/* INR is a read-to-clear event register, not a persistent scope state. */
++static int t3dso_read_inr(const struct sr_dev_inst *sdi, int *out)
++{
++	char *buf, *end;
++	long value;
++
++	if (sr_scpi_get_string(sdi->conn, ":INR?", &buf) != SR_OK)
++		return SR_ERR;
++	errno = 0;
++	value = strtol(buf, &end, 10);
++	if (errno || end == buf || *end != '\0' || value < 0 || value > 65535) {
++		sr_err("Invalid INR response: '%s'.", buf);
++		g_free(buf);
++		return SR_ERR_DATA;
++	}
++	g_free(buf);
++	*out = (int)value;
++	return SR_OK;
++}
++
++/* One query per callback: no busy loop and no timeout on a missing trigger. */
++static int t3dso_poll_acquisition(const struct sr_dev_inst *sdi)
++{
++	int inr, ret;
++
++	ret = t3dso_read_inr(sdi, &inr);
++	if (ret != SR_OK)
++		return ret;
++	if (!(inr & DEVICE_STATE_DATA_ACQ))
++		return SR_ERR_TIMEOUT; /* Pending, not a communication error. */
++	sr_dbg("New acquisition confirmed (INR=0x%04x).", inr);
++	return SR_OK;
++}
++
+ /*
+  * Waiting for a event will return a timeout after 2 to 3 seconds in order
+  * to not block the application.
+@@ -212,6 +254,16 @@
+ 
+ 			sr_dbg("Starting data capture for active frameset %" PRIu64 " of %" PRIu64,
+ 				devc->num_frames + 1, devc->limit_frames);
++			if (t3dso_digital_screen(devc)) {
++				/* Discard latched events before requesting a fresh record. */
++				if (t3dso_read_inr(sdi, &out) != SR_OK)
++					return SR_ERR;
++				sr_dbg("Cleared previous INR events (0x%04x).", out);
++				if (siglent_sds_config_set(sdi, "ARM") != SR_OK)
++					return SR_ERR;
++				siglent_sds_set_wait_event(devc, WAIT_TRIGGER);
++				return SR_OK;
++			}
+ 			if (siglent_sds_config_set(sdi, "ARM") != SR_OK)
+ 				return SR_ERR;
+ 			if (sr_scpi_get_string(sdi->conn, ":INR?", &buf) != SR_OK)
+@@ -488,6 +540,20 @@
+ 	case WAIT_NONE:
+ 		break;
+ 	case WAIT_TRIGGER:
++		if (t3dso_digital_screen(devc)) {
++			int ret = t3dso_poll_acquisition(sdi);
++
++			if (ret == SR_ERR_TIMEOUT)
++				return TRUE;
++			if (ret != SR_OK || siglent_sds_channel_start(sdi) != SR_OK) {
++				sr_err("Cannot confirm new digital acquisition; stopping.");
++				packet.type = SR_DF_FRAME_END;
++				sr_session_send(sdi, &packet);
++				sdi->driver->dev_acquisition_stop(sdi);
++				return TRUE;
++			}
++			return TRUE;
++		}
+ 		if (siglent_sds_trigger_wait(sdi) != SR_OK)
+ 			return TRUE;
+ 		if (siglent_sds_channel_start(sdi) != SR_OK)
+@@ -675,7 +741,11 @@
+ 		} else {
+ 			/* Get the next frame, starting with the first channel. */
+ 			devc->channel_entry = devc->enabled_channels;
+-			siglent_sds_capture_start(sdi);
++			if (siglent_sds_capture_start(sdi) != SR_OK) {
++				sr_err("Cannot start next digital frame; stopping.");
++				sdi->driver->dev_acquisition_stop(sdi);
++				return TRUE;
++			}
+ 
+ 			/* Start of next frame. */
+ 			packet.type = SR_DF_FRAME_BEGIN;
