@@ -1,0 +1,186 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1580,12 +1580,54 @@
+ 	return SR_OK;
+ }
+ 
++/* Refresh record geometry only after SINGLE has completed. */
++static int e11_prepare_record(const struct sr_dev_inst *sdi, struct sr_channel *ch)
++{
++	struct dev_context *devc = sdi->priv;
++	uint64_t initial_rate = devc->samplerate;
++	double points;
++	int max_points;
++	char cmd[32];
++	gboolean enabled;
++
++	g_snprintf(cmd, sizeof(cmd), "C%d:TRA?", ch->index + 1);
++	if (sr_scpi_get_bool(sdi->conn, cmd, &enabled) != SR_OK || !enabled)
++		return SR_ERR_ARG;
++	if (e11_channel_float(sdi, ch->index, "VDIV", &devc->vdiv[ch->index]) != SR_OK ||
++			e11_channel_float(sdi, ch->index, "OFST", &devc->vert_offset[ch->index]) != SR_OK ||
++			!isfinite(devc->vdiv[ch->index]) || devc->vdiv[ch->index] <= 0 ||
++			!isfinite(devc->vert_offset[ch->index]) || e11_read_rate(sdi) != SR_OK ||
++			devc->samplerate != initial_rate)
++		return SR_ERR_DATA;
++	if (sr_scpi_get_double(sdi->conn, "ACQ:POIN?", &points) != SR_OK ||
++			!isfinite(points) || points < 1 || points > devc->model->series->buffer_samples ||
++			floor(points) != points ||
++			sr_scpi_get_int(sdi->conn, "WAV:MAXP?", &max_points) != SR_OK ||
++			max_points < points) {
++		sr_err("E11 HD02 requires a record of at most 1 Mpoint and one waveform block.");
++		return SR_ERR_DATA;
++	}
++	devc->num_samples = (uint64_t)points;
++	if (sr_scpi_send(sdi->conn, "WAV:SOUR C%d", ch->index + 1) != SR_OK ||
++			sr_scpi_send(sdi->conn, "WAV:WIDT BYTE") != SR_OK ||
++			e11_expect(sdi, "WAV:WIDT?", "BYTE") != SR_OK ||
++			sr_scpi_send(sdi->conn, "WAV:STAR 0") != SR_OK ||
++			sr_scpi_send(sdi->conn, "WAV:POIN %u", (unsigned int)points) != SR_OK)
++		return SR_ERR;
++	return SR_OK;
++}
++
+ SR_PRIV int siglent_e11_stop(struct sr_dev_inst *sdi)
+ {
+ 	struct dev_context *devc = sdi->priv;
+ 	if (!devc->e11_active)
+ 		return SR_OK;
+ 	devc->e11_active = FALSE;
++	if (devc->e11_pending) {
++		devc->e11_pending = FALSE;
++		if (sr_scpi_send(sdi->conn, "TRIG:STOP") != SR_OK)
++			sr_warn("E11 failed to abort SINGLE.");
++	}
+ 	devc->e11_channel = NULL;
+ 	std_session_send_df_end(sdi);
+ 	sr_scpi_source_remove(sdi->session, sdi->conn);
+@@ -1603,10 +1645,46 @@
+ 	struct sr_analog_spec spec;
+ 	struct sr_channel *ch = devc->e11_channel;
+ 	uint64_t i;
++	char *state = NULL;
++	int ret;
+ 	(void)fd;
+ 	(void)revents;
+ 	if (!devc->e11_active || !ch)
+ 		return TRUE;
++	if (!devc->e11_pending) {
++		devc->e11_pending = TRUE;
++		devc->e11_arm_time = g_get_monotonic_time();
++		if (sr_scpi_send(sdi->conn, "TRIG_MODE SINGLE") != SR_OK)
++			goto fail;
++		return TRUE;
++	}
++	ret = sr_scpi_get_string(sdi->conn, "TRIG:STAT?", &state);
++	if (ret != SR_OK || !state)
++		goto fail;
++	g_strstrip(state);
++	if (!g_ascii_strcasecmp(state, "Arm") ||
++			!g_ascii_strcasecmp(state, "Ready") ||
++			!g_ascii_strcasecmp(state, "Trig'd")) {
++		devc->e11_seen_busy = TRUE;
++		g_free(state);
++		return TRUE;
++	}
++	if (g_ascii_strcasecmp(state, "Stop")) {
++		sr_err("E11 unexpected trigger state: %s.", state);
++		goto fail;
++	}
++	g_free(state);
++	state = NULL;
++	if (!devc->e11_seen_busy) {
++		/* Do not publish a possibly stale stopped record. */
++		if (g_get_monotonic_time() - devc->e11_arm_time < 3 * G_USEC_PER_SEC)
++			return TRUE;
++		sr_err("E11 SINGLE arm was not observed.");
++		goto fail;
++	}
++	devc->e11_pending = FALSE;
++	if (e11_prepare_record(sdi, ch) != SR_OK)
++		goto fail;
+ 	if (e11_read_record(sdi) != SR_OK) {
+ 		sr_err("E11 transfer failed; no waveform published. Reconnect before retrying.");
+ 		siglent_e11_stop(sdi);
+@@ -1634,6 +1712,11 @@
+ 	sr_session_send(sdi, &packet);
+ 	siglent_e11_stop(sdi);
+ 	return TRUE;
++fail:
++	g_free(state);
++	sr_err("E11 acquisition failed; no waveform published.");
++	siglent_e11_stop(sdi);
++	return TRUE;
+ }
+ 
+ SR_PRIV int siglent_e11_start(const struct sr_dev_inst *sdi)
+@@ -1641,10 +1724,6 @@
+ 	struct dev_context *devc = sdi->priv;
+ 	struct sr_channel *ch = NULL, *candidate;
+ 	GSList *l;
+-	double points;
+-	int max_points;
+-	char cmd[32];
+-	gboolean enabled;
+ 
+ 	if (devc->e11_active || devc->limit_frames != 1)
+ 		return SR_ERR_ARG;
+@@ -1658,40 +1737,16 @@
+ 	}
+ 	if (!ch)
+ 		goto invalid;
+-	/* Never force STOP: user must have captured the record first. */
+-	if (e11_expect(sdi, "TRIG:STAT?", "STOP") != SR_OK)
+-		return SR_ERR;
+-	g_snprintf(cmd, sizeof(cmd), "C%d:TRA?", ch->index + 1);
+-	if (sr_scpi_get_bool(sdi->conn, cmd, &enabled) != SR_OK || !enabled)
+-		return SR_ERR_ARG;
+-	if (e11_channel_float(sdi, ch->index, "VDIV", &devc->vdiv[ch->index]) != SR_OK ||
+-			e11_channel_float(sdi, ch->index, "OFST", &devc->vert_offset[ch->index]) != SR_OK ||
+-			!isfinite(devc->vdiv[ch->index]) || devc->vdiv[ch->index] <= 0 ||
+-			!isfinite(devc->vert_offset[ch->index]) || e11_read_rate(sdi) != SR_OK)
+-		return SR_ERR_DATA;
+-	if (sr_scpi_get_double(sdi->conn, "ACQ:POIN?", &points) != SR_OK ||
+-			!isfinite(points) || points < 1 || points > devc->model->series->buffer_samples ||
+-			floor(points) != points ||
+-			sr_scpi_get_int(sdi->conn, "WAV:MAXP?", &max_points) != SR_OK ||
+-			max_points < points) {
+-		sr_err("E11 HD01 requires a record of at most 1 Mpoint and one waveform block.");
+-		return SR_ERR_DATA;
+-	}
+-	devc->num_samples = (uint64_t)points;
+-	if (sr_scpi_send(sdi->conn, "WAV:SOUR C%d", ch->index + 1) != SR_OK ||
+-			sr_scpi_send(sdi->conn, "WAV:WIDT BYTE") != SR_OK ||
+-			e11_expect(sdi, "WAV:WIDT?", "BYTE") != SR_OK ||
+-			sr_scpi_send(sdi->conn, "WAV:STAR 0") != SR_OK ||
+-			sr_scpi_send(sdi->conn, "WAV:POIN %u", (unsigned int)points) != SR_OK)
+-		return SR_ERR;
+ 	if (sr_scpi_source_add(sdi->session, sdi->conn, G_IO_IN, 10,
+ 			e11_receive, (void *)sdi) != SR_OK)
+ 		return SR_ERR;
+ 	devc->e11_channel = ch;
++	devc->e11_pending = FALSE;
++	devc->e11_seen_busy = FALSE;
+ 	devc->e11_active = TRUE;
+ 	std_session_send_df_header(sdi);
+ 	return SR_OK;
+ invalid:
+-	sr_err("E11 HD01 requires exactly one enabled analog channel.");
++	sr_err("E11 HD02 requires exactly one enabled analog channel.");
+ 	return SR_ERR_ARG;
+ }
+--- a/src/hardware/siglent-sds/protocol.h
++++ b/src/hardware/siglent-sds/protocol.h
+@@ -154,8 +154,11 @@
+ 	unsigned char *buffer;
+ 	float *data;
+ 	GArray *dig_buffer;
+-	/* HD01 stopped-record acquisition state. */
++	/* E11 SINGLE acquisition state. */
+ 	gboolean e11_active;
++	gboolean e11_pending;
++	gboolean e11_seen_busy;
++	gint64 e11_arm_time;
+ 	struct sr_channel *e11_channel;
+ };
+ 
