@@ -1,6 +1,6 @@
 Name:           libsigrok
 Version:        0.5.2
-Release:        17%{?dist}
+Release:        17.1.t3dso%{?dist}
 Summary:        Basic hardware access drivers for logic analyzers
 # Combined GPLv3+ and GPLv2+ and BSD
 # Automatically converted from old format: GPLv3+ - review is highly recommended.
@@ -10,6 +10,8 @@ Source0:        http://sigrok.org/download/source/libsigrok/%{name}-%{version}.t
 # https://bugzilla.redhat.com/show_bug.cgi?id=1877485
 # https://sigrok.org/gitweb/?p=libsigrok.git;a=commit;h=3decd3b1f0cbb3a035f72e9eade42279d0507b89
 Patch0:         libsigrok-0.5.2-lto.patch
+Patch1:         0001-t3dso1204-model.patch
+Patch2:         0002-t3dso1204-udev.patch
 
 BuildRequires:  gcc-c++
 BuildRequires:  glib2-devel

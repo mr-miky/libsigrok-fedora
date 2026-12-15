@@ -1,0 +1,8 @@
+--- a/contrib/60-libsigrok.rules
++++ b/contrib/60-libsigrok.rules
+@@ -239,3 +239,5 @@
+ # Siglent USBTMC devices.
++# Teledyne Test Tools T3DSO1204
++ATTRS{idVendor}=="f4ec", ATTRS{idProduct}=="1006", ENV{ID_SIGROK}="1"
+ # f4ec:ee3a: E.g. SDS1052DL+ scope
+ # f4ec:ee38: E.g. SDS1104X-E scope
