@@ -1,0 +1,184 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -861,6 +861,165 @@
+ 	return SR_ERR_TIMEOUT;
+ }
+ 
++/*
++ * Validate the trigger source after channel and LA configuration.
++ * Changing the LA state can also change the scope trigger source.
++ */
++static int t3dso_validate_trigger_source(const struct sr_dev_inst *sdi)
++{
++	struct dev_context *devc = sdi->priv;
++	struct sr_channel *ch, *first;
++	GSList *l;
++	char *response = NULL;
++	char **tokens = NULL;
++	char *source = NULL;
++	char *target = NULL;
++	char *command = NULL;
++	char *expected = NULL;
++	gboolean channel_source = FALSE;
++	gboolean source_enabled = FALSE;
++	unsigned int i, source_idx;
++	int ret = SR_ERR;
++
++	if (!devc->enabled_channels)
++		return SR_ERR_ARG;
++
++	if (sr_scpi_get_string(sdi->conn, "TRSE?",
++			&response) != SR_OK)
++		goto done;
++
++	tokens = g_strsplit(response, ",", -1);
++
++	for (i = 0; tokens[i]; i++)
++		g_strstrip(tokens[i]);
++
++	source_idx = G_MAXUINT;
++
++	for (i = 1; tokens[i] && tokens[i + 1]; i += 2) {
++		if (!strcmp(tokens[i], "SR")) {
++			source_idx = i + 1;
++			break;
++		}
++	}
++
++	if (source_idx == G_MAXUINT) {
++		sr_err("Cannot identify trigger source in '%s'.",
++			response);
++		goto done;
++	}
++
++	source = tokens[source_idx];
++
++	g_free(devc->trigger_source);
++	devc->trigger_source = g_strdup(source);
++
++	/*
++	 * Do not change non-edge trigger configurations.
++	 */
++	if (strcmp(tokens[0], "EDGE")) {
++		ret = SR_OK;
++		goto done;
++	}
++
++	for (l = sdi->channels; l; l = l->next) {
++		ch = l->data;
++
++		if (ch->type == SR_CHANNEL_ANALOG)
++			target = g_strdup_printf("C%d", ch->index + 1);
++		else if (ch->type == SR_CHANNEL_LOGIC)
++			target = g_strdup_printf("D%d", ch->index);
++		else
++			continue;
++
++		if (!strcmp(source, target)) {
++			channel_source = TRUE;
++			source_enabled = ch->enabled;
++		}
++
++		g_free(target);
++		target = NULL;
++
++		if (channel_source)
++			break;
++	}
++
++	/*
++	 * Preserve external sources and already enabled channels.
++	 */
++	if (!channel_source || source_enabled) {
++		sr_dbg("Trigger source preserved: %s.", source);
++		ret = SR_OK;
++		goto done;
++	}
++
++	first = devc->enabled_channels->data;
++
++	if (first->type == SR_CHANNEL_ANALOG)
++		target = g_strdup_printf("C%d", first->index + 1);
++	else if (first->type == SR_CHANNEL_LOGIC)
++		target = g_strdup_printf("D%d", first->index);
++	else
++		goto done;
++
++	sr_dbg("Trigger source %s is disabled: selecting %s.",
++		source, target);
++
++	g_free(tokens[source_idx]);
++	tokens[source_idx] = g_strdup(target);
++
++	command = g_strjoinv(",", tokens);
++
++	if (siglent_sds_config_set(sdi, "TRSE %s",
++			command) != SR_OK)
++		goto done;
++
++	/*
++	 * Confirm the new source before arming acquisition.
++	 */
++	g_free(response);
++	response = NULL;
++	g_strfreev(tokens);
++	tokens = NULL;
++
++	if (sr_scpi_get_string(sdi->conn, "TRSE?",
++			&response) != SR_OK)
++		goto done;
++
++	tokens = g_strsplit(response, ",", -1);
++
++	for (i = 0; tokens[i]; i++)
++		g_strstrip(tokens[i]);
++
++	for (i = 1; tokens[i] && tokens[i + 1]; i += 2) {
++		if (!strcmp(tokens[i], "SR")) {
++			expected = tokens[i + 1];
++			break;
++		}
++	}
++
++	if (!expected || strcmp(expected, target)) {
++		sr_err("Trigger source %s not confirmed: '%s'.",
++			target, response);
++		goto done;
++	}
++
++	g_free(devc->trigger_source);
++	devc->trigger_source = g_strdup(expected);
++
++	sr_dbg("Trigger source confirmed: %s.",
++		devc->trigger_source);
++
++	ret = SR_OK;
++
++done:
++	g_free(response);
++	g_strfreev(tokens);
++	g_free(target);
++	g_free(command);
++
++	return ret;
++}
++
+ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
+ {
+ 	struct sr_scpi_dev_inst *scpi;
+@@ -957,7 +1116,14 @@
+ 	// devc->analog_frame_size = devc->model->series->buffer_samples;
+ 	// devc->digital_frame_size = devc->model->series->buffer_samples;
+ 
+-	siglent_sds_get_dev_cfg_horizontal(sdi);
++	if (!strcmp(devc->model->name, "T3DSO1204") &&
++			devc->data_source == DATA_SOURCE_SCREEN) {
++		if (t3dso_validate_trigger_source(sdi) != SR_OK)
++			return SR_ERR;
++	}
++
++	if (siglent_sds_get_dev_cfg_horizontal(sdi) != SR_OK)
++		return SR_ERR;
+ 	switch (devc->model->series->protocol) {
+ 	case SPO_MODEL:
+ 		if (siglent_sds_config_set(sdi, "WFSU SP,0,TYPE,1") != SR_OK)

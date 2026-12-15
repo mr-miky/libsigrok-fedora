@@ -1,6 +1,6 @@
 Name:           libsigrok
 Version:        0.5.2
-Release:        17.15.expC19%{?dist}
+Release:        17.15.expC23%{?dist}
 Summary:        Basic hardware access drivers for logic analyzers
 # Combined GPLv3+ and GPLv2+ and BSD
 # Automatically converted from old format: GPLv3+ - review is highly recommended.
@@ -35,6 +35,10 @@ Patch26:        0026-t3dso-scpi-waveform-framing.patch
 Patch27:        0027-siglent-fix-la-enabled.patch
 Patch28:        0028-scpi-tcp-receive-timeout.patch
 Patch29:        0029-t3dso-fix-la-commands.patch
+Patch30:        0030-t3dso-integrate-digital-acquisition.patch
+Patch31:        0031-t3dso-digital-samplerate.patch
+Patch32:        0032-t3dso-retry-la-state-command.patch
+Patch33:        0033-t3dso-trigger-source.patch
 
 BuildRequires:  gcc-c++
 BuildRequires:  glib2-devel

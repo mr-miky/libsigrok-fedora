@@ -1,0 +1,353 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -49,6 +49,19 @@
+ }
+ 
+ /* Match the T3DSO analog screen acquisition path. */
++/*
++ * T3DSO1204 digital screen acquisition.
++ */
++static gboolean t3dso_digital_screen(
++		const struct dev_context *devc)
++{
++	return !strcmp(devc->model->name, "T3DSO1204") &&
++		devc->data_source == DATA_SOURCE_SCREEN &&
++		devc->enabled_channels &&
++		((struct sr_channel *)devc->enabled_channels->data)->type
++			== SR_CHANNEL_LOGIC;
++}
++
+ static gboolean t3dso_analog_screen(const struct dev_context *devc)
+ {
+ 	return !strcmp(devc->model->name, "T3DSO1204") &&
+@@ -256,7 +269,8 @@
+ 
+ 			sr_dbg("Starting data capture for active frameset %" PRIu64 " of %" PRIu64,
+ 				devc->num_frames + 1, devc->limit_frames);
+-			if (t3dso_analog_screen(devc)) {
++			if (t3dso_analog_screen(devc) ||
++					t3dso_digital_screen(devc)) {
+ 				if (t3dso_read_inr(sdi, &out) != SR_OK)
+ 					return SR_ERR;
+ 				sr_dbg("Cleared previous INR events (0x%04x).", out);
+@@ -328,6 +342,12 @@
+ 	ch = devc->channel_entry->data;
+ 
+ 	sr_dbg("Start reading data from channel %s.", ch->name);
++
++	/* Digital queries and reads are paired in siglent_sds_get_digital(). */
++	if (ch->type == SR_CHANNEL_LOGIC) {
++		siglent_sds_set_wait_event(devc, WAIT_NONE);
++		return SR_OK;
++	}
+ 
+ 	switch (devc->model->series->protocol) {
+ 	case NON_SPO_MODEL:
+@@ -587,121 +607,117 @@
+ 	return ret;
+ }
+ 
+-static int siglent_sds_get_digital(const struct sr_dev_inst *sdi, struct sr_channel *ch)
++/* Digital DAT2 blocks declare the number of bits, not payload bytes. */
++static int siglent_sds_get_digital(const struct sr_dev_inst *sdi)
+ {
+ 	struct sr_scpi_dev_inst *scpi = sdi->conn;
+ 	struct dev_context *devc = sdi->priv;
+-	GArray *tmp_samplebuf; /* Temp buffer while iterating over the scope samples */
+-	char *buf = (char *)devc->buffer; /* Buffer from scope */
+-	uint8_t tmp_value; /* Holding temp value from data */
+-	GArray *data_low_channels, *data_high_channels, *buffdata;
++	struct sr_channel *ch;
+ 	GSList *l;
+-	gboolean low_channels; /* Lower channels enabled */
+-	gboolean high_channels; /* Higher channels enabled */
+-	int len, channel_index;
+-	long samples_index;
+-
+-	len = 0;
+-	channel_index = 0;
+-	low_channels = FALSE;
+-	high_channels = FALSE;
+-	data_low_channels = g_array_new(FALSE, TRUE, sizeof(uint8_t));
+-	data_high_channels = g_array_new(FALSE, TRUE, sizeof(uint8_t));
++	uint64_t samples = devc->memory_depth_digital;
++	gsize packed, capacity, used, pos, digits, declared, payload, i;
++	gboolean t3dso = !strcmp(devc->model->name, "T3DSO1204");
++	gint64 deadline;
++	uint8_t *raw, *dst;
++	int n, ret = SR_ERR;
++
++	if (!samples || samples > G_MAXUINT / 2 ||
++			samples > devc->model->series->buffer_samples)
++		return SR_ERR_DATA;
++	packed = (samples + 7) / 8;
++	/* WFSU persists across sessions; request the whole digital record. */
++	if (t3dso && sr_scpi_send(scpi, "WFSU SP,0,NP,%" PRIu64 ",FP,0", samples) != SR_OK)
++		return SR_ERR;
++	capacity = packed + 128;
++	raw = g_malloc(capacity);
++	devc->dig_buffer = g_array_sized_new(FALSE, TRUE, 1, samples * 2);
++	g_array_set_size(devc->dig_buffer, samples * 2);
++	dst = (uint8_t *)devc->dig_buffer->data;
+ 
+ 	for (l = sdi->channels; l; l = l->next) {
+ 		ch = l->data;
+-		samples_index = 0;
+-		if (ch->type == SR_CHANNEL_LOGIC) {
+-			if (ch->enabled) {
+-				if (sr_scpi_send(sdi->conn, "D%d:WF? DAT2", ch->index) != SR_OK)
+-					return SR_ERR;
+-				if (sr_scpi_read_begin(scpi) != SR_OK)
+-					return TRUE;
+-				len = sr_scpi_read_data(scpi, buf, -1);
+-				if (len < 0)
+-					return TRUE;
+-				len -= 15;
+-				buffdata = g_array_sized_new(FALSE, FALSE, sizeof(uint8_t), len);
+-				buf += 15; /* Skipping the data header. */
+-				g_array_append_vals(buffdata, buf, len);
+-				tmp_samplebuf = g_array_sized_new(FALSE, FALSE, sizeof(uint8_t), len); /* New temp buffer. */
+-				for (uint64_t cur_sample_index = 0; cur_sample_index < devc->memory_depth_digital; cur_sample_index++) {
+-					char sample = (char)g_array_index(buffdata, uint8_t, cur_sample_index);
+-					for (int ii = 0; ii < 8; ii++, sample >>= 1) {
+-						if (ch->index < 8) {
+-							channel_index = ch->index;
+-							if (data_low_channels->len <= samples_index) {
+-								tmp_value = 0; /* New sample. */
+-								low_channels = TRUE; /* We have at least one enabled low channel. */
+-							} else {
+-								/* Get previous stored sample from low channel buffer. */
+-								tmp_value = g_array_index(data_low_channels, uint8_t, samples_index);
+-							}
+-						} else {
+-							channel_index = ch->index - 8;
+-							if (data_high_channels->len <= samples_index) {
+-								tmp_value = 0; /* New sample. */
+-								high_channels = TRUE; /* We have at least one enabled high channel. */
+-							} else {
+-								/* Get previous stored sample from high channel buffer. */
+-								tmp_value = g_array_index(data_high_channels, uint8_t, samples_index);
+-							}
+-						}
+-						/* Check if the current scope sample bit is set. */
+-						if (sample & 0x1)
+-							tmp_value |= 1UL << channel_index; /* Set current scope sample bit based on channel index. */
+-						g_array_append_val(tmp_samplebuf, tmp_value);
+-						samples_index++;
+-					}
++		if (ch->type != SR_CHANNEL_LOGIC || !ch->enabled)
++			continue;
++		if (ch->index < 0 || ch->index >= 16)
++			goto done;
++		if (sr_scpi_send(scpi, "D%d:WF? DAT2", ch->index) != SR_OK ||
++				sr_scpi_read_begin(scpi) != SR_OK)
++			goto done;
++		used = 0;
++		deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
++		while (t3dso ? used < packed + 18 : !sr_scpi_read_complete(scpi)) {
++			if (used == capacity)
++				goto done;
++			n = sr_scpi_read_data(scpi, (char *)raw + used,
++				MIN((t3dso ? packed + 18 : capacity) - used, (gsize)4096));
++			if (n < 0 || (gsize)n > (t3dso ? packed + 18 : capacity) - used)
++				goto done;
++			if (!n) {
++				if (g_get_monotonic_time() >= deadline)
++					goto done;
++				g_usleep(1000);
++				continue;
++			}
++			used += n;
++			/* Reject a short or unexpected record as soon as its header arrives. */
++			if (t3dso && used >= 16) {
++				if (memcmp(raw, "DAT2,#9", 7))
++					goto done;
++				declared = 0;
++				for (i = 7; i < 16; i++) {
++					if (raw[i] < '0' || raw[i] > '9')
++						goto done;
++					declared = declared * 10 + raw[i] - '0';
+ 				}
+-
+-				/* Clear the buffers to prepare for the new samples */
+-				if (ch->index < 8) {
+-					g_array_free(data_low_channels, FALSE);
+-					data_low_channels = g_array_new(FALSE, FALSE, sizeof(uint8_t));
+-				} else {
+-					g_array_free(data_high_channels, FALSE);
+-					data_high_channels = g_array_new(FALSE, FALSE, sizeof(uint8_t));
++				if (declared != samples) {
++					sr_err("D%d: DAT2 declared %" G_GSIZE_FORMAT ", expected %" PRIu64 " samples.",
++						ch->index, declared, samples);
++					goto done;
+ 				}
+-
+-				/* Storing the converted temp values from the the scope into the buffers. */
+-				for (long index = 0; index < tmp_samplebuf->len; index++) {
+-					uint8_t value = g_array_index(tmp_samplebuf, uint8_t, index);
+-					if (ch->index < 8)
+-						g_array_append_val(data_low_channels, value);
+-					else
+-						g_array_append_val(data_high_channels, value);
+-				}
+-				g_array_free(tmp_samplebuf, TRUE);
+-				g_array_free(buffdata, TRUE);
+-			}
+-		}
+-	}
+-
+-	/* Combining the lower and higher channel buffers into one buffer for sigrok. */
+-	devc->dig_buffer = g_array_new(FALSE, FALSE, sizeof(uint8_t));
+-	for (uint64_t index = 0; index < devc->memory_depth_digital; index++) {
+-		uint8_t value;
+-		if (low_channels) {
+-			value = g_array_index(data_low_channels, uint8_t, index);
+-			g_array_append_val(devc->dig_buffer, value);
+-		} else {
+-			value = 0;
+-			g_array_append_val(devc->dig_buffer, value);
+-		}
+-		if (high_channels) {
+-			value = g_array_index(data_high_channels, uint8_t, index);
+-			g_array_append_val(devc->dig_buffer, value);
+-		} else {
+-			value = 0;
+-			g_array_append_val(devc->dig_buffer, value);
+-		}
+-	}
+-
+-	g_array_free(data_low_channels, TRUE);
+-	g_array_free(data_high_channels, TRUE);
+-
+-	return len;
++			}
++			deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
++		}
++		/* Allow the optional SCPI text prefix before the block. */
++		for (pos = 0; pos < used && pos < 64 && raw[pos] != '#'; pos++);
++		if (pos >= used || pos == 64 || raw[pos] != '#' || used - pos < 2)
++			goto done;
++		if (raw[pos + 1] < '1' || raw[pos + 1] > '9')
++			goto done;
++		digits = raw[pos + 1] - '0';
++		pos += 2;
++		if (used - pos < digits)
++			goto done;
++		declared = 0;
++		for (i = 0; i < digits; i++) {
++			if (raw[pos + i] < '0' || raw[pos + i] > '9')
++				goto done;
++			declared = declared * 10 + raw[pos + i] - '0';
++		}
++		payload = pos + digits;
++		sr_dbg("D%d: DAT2 declared %" G_GSIZE_FORMAT ", received %" G_GSIZE_FORMAT " bytes.",
++			ch->index, declared, used);
++		if (declared != samples || used - payload < packed)
++			goto done;
++		if (t3dso && (payload != 16 || memcmp(raw, "DAT2,#9", 7) ||
++				used != payload + packed + 2 ||
++				raw[used - 2] != '\n' || raw[used - 1] != '\n'))
++			goto done;
++		for (i = payload + packed; i < used; i++)
++			if (raw[i] != '\r' && raw[i] != '\n')
++				goto done;
++		for (i = 0; i < samples; i++)
++			if (raw[payload + i / 8] & (1U << (i % 8)))
++				dst[2 * i + ch->index / 8] |= 1U << (ch->index % 8);
++	}
++	ret = SR_OK;
++done:
++	g_free(raw);
++	if (ret != SR_OK) {
++		sr_err("Digital waveform transfer failed or invalid DAT2 block.");
++		g_array_free(devc->dig_buffer, TRUE);
++		devc->dig_buffer = NULL;
++	}
++	return ret;
+ }
+ 
+ SR_PRIV int siglent_sds_receive(int fd, int revents, void *cb_data)
+@@ -737,19 +753,16 @@
+ 	case WAIT_NONE:
+ 		break;
+ 	case WAIT_TRIGGER:
+-		if (t3dso_analog_screen(devc)) {
++		if (t3dso_analog_screen(devc) ||
++				t3dso_digital_screen(devc)) {
+ 			int ret = t3dso_poll_acquisition(sdi);
+ 
+ 			if (ret == SR_ERR_TIMEOUT)
+ 				return TRUE;
+ 
+-			if (ret == SR_OK) {
+-
+-			}
+-
+ 			if (ret != SR_OK ||
+ 					siglent_sds_channel_start(sdi) != SR_OK) {
+-				sr_err("Cannot confirm new analog acquisition; stopping.");
++				sr_err("Cannot confirm new acquisition; stopping.");
+ 				packet.type = SR_DF_FRAME_END;
+ 				sr_session_send(sdi, &packet);
+ 				sdi->driver->dev_acquisition_stop(sdi);
+@@ -1118,17 +1131,22 @@
+ 			}
+ 		}
+ 	} else {
+-		if (!siglent_sds_get_digital(sdi, ch))
++		if (siglent_sds_get_digital(sdi) != SR_OK) {
++			packet.type = SR_DF_FRAME_END;
++			sr_session_send(sdi, &packet);
++			sdi->driver->dev_acquisition_stop(sdi);
+ 			return TRUE;
++		}
+ 		logic.length = devc->dig_buffer->len;
+ 		logic.unitsize = 2;
+ 		logic.data = devc->dig_buffer->data;
+ 		packet.type = SR_DF_LOGIC;
+ 		packet.payload = &logic;
+ 		sr_session_send(sdi, &packet);
++		g_array_free(devc->dig_buffer, TRUE);
++		devc->dig_buffer = NULL;
+ 		packet.type = SR_DF_FRAME_END;
+ 		sr_session_send(sdi, &packet);
+-		sdi->driver->dev_acquisition_stop(sdi);
+ 
+ 		if (++devc->num_frames == devc->limit_frames) {
+ 			/* Last frame, stop capture. */
+@@ -1136,7 +1154,11 @@
+ 		} else {
+ 			/* Get the next frame, starting with the first channel. */
+ 			devc->channel_entry = devc->enabled_channels;
+-			siglent_sds_capture_start(sdi);
++			if (siglent_sds_capture_start(sdi) != SR_OK) {
++				sr_err("Cannot start next digital frame; stopping.");
++				sdi->driver->dev_acquisition_stop(sdi);
++				return TRUE;
++			}
+ 
+ 			/* Start of next frame. */
+ 			packet.type = SR_DF_FRAME_BEGIN;
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -875,6 +875,20 @@
+ 			some_digital = TRUE;
+ 	}
+ 
++	/* Mixed-mode acquisition requires explicit timing support. */
++	if (!strcmp(devc->model->name, "T3DSO1204") &&
++			some_digital) {
++		for (l = sdi->channels; l; l = l->next) {
++			ch = l->data;
++			if (ch->type == SR_CHANNEL_ANALOG &&
++					ch->enabled) {
++				sr_err("Mixed analog/digital acquisition "
++					"is not supported yet.");
++				return SR_ERR_ARG;
++			}
++		}
++	}
++
+ 	for (l = sdi->channels; l; l = l->next) {
+ 		ch = l->data;
+ 		if (ch->type == SR_CHANNEL_ANALOG) {

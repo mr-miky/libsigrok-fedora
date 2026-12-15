@@ -1,0 +1,64 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1408,17 +1408,14 @@
+ 		devc->memory_depth_analog = samplerate_scope;
+ 		break;
+ 	case ESERIES:
+-		cmd = g_strdup_printf("SANU? C1");
+-		if (sr_scpi_get_float(sdi->conn, cmd, &fvalue) != SR_OK)
++		if (sr_scpi_get_float(sdi->conn, "SANU? C1", &fvalue) != SR_OK)
+ 			return SR_ERR;
+ 		devc->memory_depth_analog = (long)fvalue;
+ 		if (devc->la_enabled) {
+-			cmd = g_strdup_printf("SANU? D0");
+-			if (sr_scpi_get_float(sdi->conn, cmd, &fvalue) != SR_OK)
++			if (sr_scpi_get_float(sdi->conn, "SANU? D0", &fvalue) != SR_OK)
+ 				return SR_ERR;
+ 			devc->memory_depth_digital = (long)fvalue;
+ 		}
+-		g_free(cmd);
+ 		break;
+ 	};
+ 
+@@ -1427,7 +1424,40 @@
+ 		return SR_ERR;
+ 
+ 	sr_dbg("Current timebase: %g.", devc->timebase);
+-	devc->samplerate = devc->memory_depth_analog / (devc->timebase * devc->model->series->num_horizontal_divs);
++	if (t3dso_digital_screen(devc)) {
++		char timebase_string[G_ASCII_DTOSTR_BUF_SIZE];
++		double timebase, rate;
++
++		/*
++		 * Recover the nominal decimal timebase before calculating
++		 * the digital sample rate.
++		 */
++		g_ascii_formatd(timebase_string, sizeof(timebase_string),
++			"%.7g", (double)devc->timebase);
++		timebase = g_ascii_strtod(timebase_string, NULL);
++
++		if (!isfinite(timebase) || timebase <= 0 ||
++				!devc->memory_depth_digital ||
++				!devc->model->series->num_horizontal_divs)
++			return SR_ERR_DATA;
++
++		rate = (double)devc->memory_depth_digital /
++			(timebase * devc->model->series->num_horizontal_divs);
++
++		if (!isfinite(rate) || rate < 1.0 ||
++				rate >= (double)G_MAXUINT64)
++			return SR_ERR_DATA;
++
++		devc->samplerate = (uint64_t)round(rate);
++
++		sr_dbg("Digital timing: samples=%" PRIu64
++			" timebase=%.12g samplerate=%" PRIu64 ".",
++			devc->memory_depth_digital, timebase,
++			devc->samplerate);
++	} else {
++		devc->samplerate = devc->memory_depth_analog /
++			(devc->timebase * devc->model->series->num_horizontal_divs);
++	}
+ 	sr_dbg("Current samplerate: %" PRIu64 ".", devc->samplerate);
+ 	sr_dbg("Current memory depth: %lu.", devc->memory_depth_analog);
+ 
