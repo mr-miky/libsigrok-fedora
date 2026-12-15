@@ -1,0 +1,15 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -631,7 +631,11 @@
+ 				gint64 deadline = started + 5000000;
+ 				unsigned int retries = 0;
+ 
+-				while (len > 0 && devc->num_samples == 0) {
++				while (len > 0 && (devc->num_samples == 0 ||
++						sr_scpi_read_complete(scpi))) {
++					sr_dbg("Analog readiness: declared samples=%lu, response complete=%d.",
++						(unsigned long)devc->num_samples,
++						sr_scpi_read_complete(scpi));
+ 					if (!sr_scpi_read_complete(scpi)) {
+ 						sr_err("Empty waveform response not complete.");
+ 						len = SR_ERR;

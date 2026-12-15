@@ -1,0 +1,103 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -795,6 +795,59 @@
+ 	return SR_OK;
+ }
+ 
++/*
++ * T3DSO1204 uses DI:SW ON/OFF to control the logic analyzer.
++ * Update the cached state only after successful readback.
++ */
++static int t3dso_set_la_state(struct sr_dev_inst *sdi,
++		gboolean enabled)
++{
++	struct dev_context *devc = sdi->priv;
++	gboolean status;
++	gint64 started, deadline;
++	unsigned int polls = 0;
++
++	started = g_get_monotonic_time();
++	deadline = started + 5000000;
++
++	if (siglent_sds_config_set(sdi, "DI:SW %s",
++			enabled ? "ON" : "OFF") != SR_OK)
++		return SR_ERR;
++
++	do {
++		if (sr_scpi_get_bool(sdi->conn, "DI:SW?",
++				&status) != SR_OK) {
++			sr_err("Cannot read logic analyzer state.");
++			return SR_ERR;
++		}
++
++		polls++;
++
++		/* Cache the actual confirmed hardware state. */
++		devc->la_enabled = status;
++
++		if (status == enabled) {
++			sr_dbg("Logic analyzer confirmed %s: "
++				"polls=%u elapsed=%" G_GINT64_FORMAT " us.",
++				enabled ? "ON" : "OFF", polls,
++				g_get_monotonic_time() - started);
++
++			return SR_OK;
++		}
++
++		if (g_get_monotonic_time() >= deadline)
++			break;
++
++		g_usleep(10000);
++
++	} while (g_get_monotonic_time() < deadline);
++
++	sr_err("Logic analyzer did not reach requested state %s.",
++		enabled ? "ON" : "OFF");
++
++	return SR_ERR_TIMEOUT;
++}
++
+ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
+ {
+ 	struct sr_scpi_dev_inst *scpi;
+@@ -839,9 +892,14 @@
+ 			if (ch->enabled) {
+ 				/* Turn on LA module if currently off and digital channels are enabled. */
+ 				if (!devc->la_enabled) {
+-					if (siglent_sds_config_set(sdi, "DI:SW?") != SR_OK)
+-						return SR_ERR;
+-					devc->la_enabled = TRUE;
++					if (!strcmp(devc->model->name, "T3DSO1204")) {
++						if (t3dso_set_la_state(sdi, TRUE) != SR_OK)
++							return SR_ERR;
++					} else {
++						if (siglent_sds_config_set(sdi, "DI:SW?") != SR_OK)
++							return SR_ERR;
++						devc->la_enabled = TRUE;
++					}
+ 				}
+ 				devc->enabled_channels = g_slist_append(
+ 					devc->enabled_channels, ch);
+@@ -857,12 +915,16 @@
+ 		return SR_ERR;
+ 	/* Turn off LA module if on and no digital channels selected. */
+ 	if (devc->la_enabled && !some_digital) {
+-		if (siglent_sds_config_set(sdi, "DGST OFF") != SR_OK)
+-			return SR_ERR;
+-
+-		devc->la_enabled = FALSE;
+-		g_usleep(500000);
+-		sr_dbg("Logic analyzer disabled.");
++		if (!strcmp(devc->model->name, "T3DSO1204")) {
++			if (t3dso_set_la_state(sdi, FALSE) != SR_OK)
++				return SR_ERR;
++		} else {
++			if (siglent_sds_config_set(sdi, "DGST OFF") != SR_OK)
++				return SR_ERR;
++			devc->la_enabled = FALSE;
++			g_usleep(500000);
++			sr_dbg("Logic analyzer disabled.");
++		}
+ 	}
+ 
+ 	// devc->analog_frame_size = devc->model->series->buffer_samples;

@@ -1,0 +1,22 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -856,12 +856,14 @@
+ 	if (!devc->enabled_channels)
+ 		return SR_ERR;
+ 	/* Turn off LA module if on and no digital channels selected. */
+-	if (devc->la_enabled && !some_digital)
+-		if (siglent_sds_config_set(sdi, "DGST OFF") != SR_OK) {
+-			devc->la_enabled = FALSE;
+-			g_usleep(500000);
++	if (devc->la_enabled && !some_digital) {
++		if (siglent_sds_config_set(sdi, "DGST OFF") != SR_OK)
+ 			return SR_ERR;
+-		}
++
++		devc->la_enabled = FALSE;
++		g_usleep(500000);
++		sr_dbg("Logic analyzer disabled.");
++	}
+ 
+ 	// devc->analog_frame_size = devc->model->series->buffer_samples;
+ 	// devc->digital_frame_size = devc->model->series->buffer_samples;

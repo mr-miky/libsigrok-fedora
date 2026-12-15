@@ -1,0 +1,17 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -345,8 +345,12 @@
+ 		}
+ 		siglent_sds_set_wait_event(devc, WAIT_NONE);
+ 		if (sr_scpi_read_begin(sdi->conn) != SR_OK)
+-			return TRUE;
+-		siglent_sds_set_wait_event(devc, WAIT_BLOCK);
++			return t3dso_analog_screen(devc) ? SR_ERR : TRUE;
++
++		if (t3dso_analog_screen(devc))
++			siglent_sds_set_wait_event(devc, WAIT_NONE);
++		else
++			siglent_sds_set_wait_event(devc, WAIT_BLOCK);
+ 		break;
+ 	}
+ 

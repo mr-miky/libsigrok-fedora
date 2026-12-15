@@ -1,0 +1,31 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -314,11 +314,23 @@
+ 	int block_offset = 15; /* Offset for descriptor block. */
+ 	long data_length = 0;
+ 
+-	/* Read header from device. */
+-	ret = sr_scpi_read_data(scpi, buf, SIGLENT_HEADER_SIZE);
+-	if (ret < SIGLENT_HEADER_SIZE) {
+-		sr_err("Read error while reading data header.");
+-		return SR_ERR;
++	/* Accumulate the header across partial transport reads. */
++	ret = 0;
++	while (ret < SIGLENT_HEADER_SIZE) {
++		int n;
++
++		n = sr_scpi_read_data(scpi, buf + ret,
++			SIGLENT_HEADER_SIZE - ret);
++
++		sr_dbg("Analog header fragment: received=%d accumulated=%d expected=%d",
++			n, ret, SIGLENT_HEADER_SIZE);
++
++		if (n <= 0 || n > SIGLENT_HEADER_SIZE - ret) {
++			sr_err("Read error while reading data header.");
++			return SR_ERR;
++		}
++
++		ret += n;
+ 	}
+ 	sr_dbg("Device returned %i bytes.", ret);
+ 	devc->num_header_bytes += ret;

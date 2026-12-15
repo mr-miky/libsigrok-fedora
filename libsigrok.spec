@@ -1,6 +1,6 @@
 Name:           libsigrok
 Version:        0.5.2
-Release:        17.14.t3dso%{?dist}
+Release:        17.15.expC19%{?dist}
 Summary:        Basic hardware access drivers for logic analyzers
 # Combined GPLv3+ and GPLv2+ and BSD
 # Automatically converted from old format: GPLv3+ - review is highly recommended.
@@ -12,14 +12,29 @@ Source0:        http://sigrok.org/download/source/libsigrok/%{name}-%{version}.t
 Patch0:         libsigrok-0.5.2-lto.patch
 Patch1:         0001-t3dso1204-model.patch
 Patch2:         0002-t3dso1204-udev.patch
-Patch3:         0003-fix-digital-transfer.patch
-Patch4:         0004-t3dso-dat2-full-record.patch
-Patch5:         0005-t3dso-digital-polling.patch
-Patch6:         0006-t3dso-digital-inr-events.patch
 Patch7:         0007-usbtmc-validate-header.patch
 Patch8:         0008-usbtmc-retry-empty-bulkin.patch
 Patch9:         0009-usbtmc-extend-timeout.patch
 Patch10:        0010-usbtmc-retry-empty-continuation.patch
+Patch11:        0011-usbtmc-header-diagnostics.patch
+Patch12:        0012-usbtmc-trace-requests.patch
+Patch13:        0013-siglent-remove-duplicate-read-begin.patch
+Patch14:        0014-siglent-accumulate-analog-header.patch
+Patch15:        0015-siglent-cached-samplerate.patch
+Patch16:        0016-siglent-full-analog-transfer.patch
+Patch17:        0017-siglent-short-polling-interval.patch
+Patch18:        0018-t3dso-analog-inr-events.patch
+Patch19:        0019-siglent-analog-state-transition.patch
+Patch20:        0020-siglent-analog-readiness-test.patch
+Patch21:        0021-siglent-dynamic-analog-readiness.patch
+Patch22:        0022-siglent-analog-readiness-complete.patch
+Patch23:        0023-siglent-wavedesc-diagnostics.patch
+Patch24:        0024-siglent-analog-buffer-capacity.patch
+Patch25:        0025-siglent-waveform-samplerate.patch
+Patch26:        0026-t3dso-scpi-waveform-framing.patch
+Patch27:        0027-siglent-fix-la-enabled.patch
+Patch28:        0028-scpi-tcp-receive-timeout.patch
+Patch29:        0029-t3dso-fix-la-commands.patch
 
 BuildRequires:  gcc-c++
 BuildRequires:  glib2-devel

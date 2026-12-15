@@ -1,0 +1,20 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -727,8 +727,16 @@
+ 				sr_dbg("Analog capture: expecting %" PRIu64 " samples.",
+ 					expected);
+ 
+-				if (!expected || expected > devc->memory_depth_analog)
++				if (!expected ||
++						expected > devc->model->series->buffer_samples) {
++					sr_err("Analog capture exceeds buffer capacity.");
+ 					goto analog_read_error;
++				}
++
++				sr_dbg("Analog buffer: capacity=%d cached depth=%" PRIu64
++					" waveform samples=%" PRIu64 ".",
++					devc->model->series->buffer_samples,
++					devc->memory_depth_analog, expected);
+ 
+ 				while (received < expected) {
+ 					int n;

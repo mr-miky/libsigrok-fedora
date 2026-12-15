@@ -1,0 +1,56 @@
+--- a/src/scpi/scpi_tcp.c
++++ b/src/scpi/scpi_tcp.c
+@@ -28,6 +28,7 @@
+ #include <unistd.h>
+ #ifndef _WIN32
+ #include <sys/socket.h>
++#include <sys/time.h>
+ #include <netinet/in.h>
+ #include <arpa/inet.h>
+ #include <netdb.h>
+@@ -40,6 +41,7 @@
+ #define LOG_PREFIX "scpi_tcp"
+ 
+ #define LENGTH_BYTES 4
++#define TCP_RECEIVE_TIMEOUT_MS 5000
+ 
+ struct scpi_tcp {
+ 	char *address;
+@@ -78,6 +80,14 @@
+ 	struct addrinfo hints;
+ 	struct addrinfo *results, *res;
+ 	int err;
++#ifdef _WIN32
++	DWORD receive_timeout = TCP_RECEIVE_TIMEOUT_MS;
++#else
++	struct timeval receive_timeout = {
++		.tv_sec = TCP_RECEIVE_TIMEOUT_MS / 1000,
++		.tv_usec = (TCP_RECEIVE_TIMEOUT_MS % 1000) * 1000,
++	};
++#endif
+ 
+ 	memset(&hints, 0, sizeof(hints));
+ 	hints.ai_family = AF_UNSPEC;
+@@ -101,6 +111,22 @@
+ 			tcp->socket = -1;
+ 			continue;
+ 		}
++		/*
++		 * Prevent an incomplete SCPI response from blocking
++		 * the session indefinitely.
++		 */
++		if (setsockopt(tcp->socket, SOL_SOCKET, SO_RCVTIMEO,
++				(const char *)&receive_timeout,
++				sizeof(receive_timeout)) != 0) {
++			sr_err("Cannot set TCP receive timeout.");
++			close(tcp->socket);
++			tcp->socket = -1;
++			continue;
++		}
++
++		sr_dbg("TCP receive timeout: %d ms.",
++			TCP_RECEIVE_TIMEOUT_MS);
++
+ 		break;
+ 	}
+ 

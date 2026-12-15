@@ -1,0 +1,38 @@
+--- a/src/scpi/scpi_usbtmc_libusb.c
++++ b/src/scpi/scpi_usbtmc_libusb.c
+@@ -490,6 +490,10 @@
+ 
+ 	uscpi->bTag++;
+ 	uscpi->bTag += !uscpi->bTag; /* bTag == 0 is invalid so avoid it. */
++	if (msg_id == REQUEST_DEV_DEP_MSG_IN)
++		sr_dbg("USBTMC TRACE REQUEST: tag=%u size=%d",
++			(unsigned)uscpi->bTag, size);
++
+ 
+ 	usbtmc_bulk_out_header_write(uscpi->buffer, msg_id, uscpi->bTag,
+ 	                             size, transfer_attributes, 0);
+@@ -555,6 +559,24 @@
+ 
+ 		break;
+ 	}
++
++
++	sr_dbg("USBTMC TRACE RX: actual=%d expected_tag=%u "
++		"header=%02x %02x %02x %02x "
++		"%02x %02x %02x %02x %02x %02x %02x %02x",
++		transferred, (unsigned)uscpi->bTag,
++		(unsigned)R8(data + 0),
++		(unsigned)R8(data + 1),
++		(unsigned)R8(data + 2),
++		(unsigned)R8(data + 3),
++		(unsigned)R8(data + 4),
++		(unsigned)R8(data + 5),
++		(unsigned)R8(data + 6),
++		(unsigned)R8(data + 7),
++		(unsigned)R8(data + 8),
++		(unsigned)R8(data + 9),
++		(unsigned)R8(data + 10),
++		(unsigned)R8(data + 11));
+ 
+ 	if (usbtmc_bulk_in_header_read(data, msg_id, uscpi->bTag, &message_size,
+ 	                               transfer_attributes) != SR_OK) {

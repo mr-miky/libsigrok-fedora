@@ -1,0 +1,15 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -560,6 +560,12 @@
+ 
+ 			if (ret == SR_ERR_TIMEOUT)
+ 				return TRUE;
++
++			if (ret == SR_OK) {
++				sr_dbg("Analog readiness test: waiting 200 ms.");
++				g_usleep(200000);
++			}
++
+ 			if (ret != SR_OK ||
+ 					siglent_sds_channel_start(sdi) != SR_OK) {
+ 				sr_err("Cannot confirm new analog acquisition; stopping.");

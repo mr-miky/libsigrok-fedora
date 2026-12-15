@@ -1,0 +1,13 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -523,9 +523,7 @@
+ 					return TRUE;
+ 				break;
+ 			case ESERIES:
+-				/* The newer models (ending with the E) have faster CPUs but still need time when a slow timebase is selected. */
+-				if (sr_scpi_read_begin(scpi) != SR_OK)
+-					return TRUE;
++				/* The USBTMC read was already started by channel_start(). */
+ 				wait = ((devc->timebase * devc->model->series->num_horizontal_divs) * 100000);
+ 				sr_dbg("Waiting %.f0 ms for device to prepare the output buffers", wait / 1000);
+ 				g_usleep(wait);

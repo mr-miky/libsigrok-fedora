@@ -1,0 +1,255 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -361,6 +361,74 @@
+ 	return SR_OK;
+ }
+ 
++/*
++ * T3DSO1204 analog waveform format:
++ *
++ * ALL,#9nnnnnnnnn + WAVEDESC + samples + LF LF
++ *
++ * Prefix:      15 bytes
++ * Descriptor: 346 bytes
++ * Samples:     block length minus descriptor length
++ * Terminators: 2 bytes, outside the declared SCPI block
++ */
++#define T3DSO_WF_PREFIX_SIZE 15
++#define T3DSO_WF_DESC_SIZE   346
++#define T3DSO_WF_HEADER_SIZE \
++	(T3DSO_WF_PREFIX_SIZE + T3DSO_WF_DESC_SIZE)
++
++static int t3dso_read_exact(struct sr_scpi_dev_inst *scpi,
++		char *buf, int length)
++{
++	int received = 0;
++
++	while (received < length) {
++		int n;
++
++		n = sr_scpi_read_data(scpi, buf + received,
++			length - received);
++
++		if (n <= 0 || n > length - received) {
++			sr_err("T3DSO short read: %d of %d bytes.",
++				received, length);
++			return SR_ERR;
++		}
++
++		received += n;
++	}
++
++	return SR_OK;
++}
++
++static int t3dso_read_waveform_end(
++		struct sr_scpi_dev_inst *scpi)
++{
++	char tail[2];
++
++	if (t3dso_read_exact(scpi, tail, sizeof(tail)) != SR_OK)
++		return SR_ERR;
++
++	if (tail[0] != '\n' || tail[1] != '\n') {
++		sr_err("Invalid waveform terminator: %02x %02x.",
++			(unsigned char)tail[0],
++			(unsigned char)tail[1]);
++		return SR_ERR_DATA;
++	}
++
++	/*
++	 * RAW TCP has no intrinsic message boundaries.
++	 * The explicit SCPI block length and LF LF delimit it.
++	 */
++	if (scpi->transport != SCPI_TRANSPORT_RAW_TCP &&
++			!sr_scpi_read_complete(scpi)) {
++		sr_err("Waveform response not complete after terminator.");
++		return SR_ERR;
++	}
++
++	sr_dbg("Analog waveform terminator: 0a 0a.");
++
++	return SR_OK;
++}
++
+ /* Read the header of a data block. */
+ static int siglent_sds_read_header(struct sr_dev_inst *sdi)
+ {
+@@ -370,24 +438,72 @@
+ 	int ret, desc_length;
+ 	int block_offset = 15; /* Offset for descriptor block. */
+ 	long data_length = 0;
+-
+-	/* Accumulate the header across partial transport reads. */
+-	ret = 0;
+-	while (ret < SIGLENT_HEADER_SIZE) {
+-		int n;
+-
+-		n = sr_scpi_read_data(scpi, buf + ret,
+-			SIGLENT_HEADER_SIZE - ret);
+-
+-		sr_dbg("Analog header fragment: received=%d accumulated=%d expected=%d",
+-			n, ret, SIGLENT_HEADER_SIZE);
+-
+-		if (n <= 0 || n > SIGLENT_HEADER_SIZE - ret) {
+-			sr_err("Read error while reading data header.");
++	uint32_t block_length = 0;
++
++	if (t3dso_analog_screen(devc)) {
++		int i;
++
++		if (t3dso_read_exact(scpi, buf,
++				T3DSO_WF_PREFIX_SIZE) != SR_OK)
+ 			return SR_ERR;
+-		}
+-
+-		ret += n;
++
++		if (memcmp(buf, "ALL,#9", 6)) {
++			sr_err("Invalid T3DSO waveform prefix.");
++			return SR_ERR_DATA;
++		}
++
++		for (i = 6; i < T3DSO_WF_PREFIX_SIZE; i++) {
++			if (buf[i] < '0' || buf[i] > '9') {
++				sr_err("Invalid SCPI block length.");
++				return SR_ERR_DATA;
++			}
++
++			block_length = block_length * 10 +
++				(buf[i] - '0');
++		}
++
++		if (block_length < T3DSO_WF_DESC_SIZE ||
++				block_length - T3DSO_WF_DESC_SIZE >
++				devc->model->series->buffer_samples) {
++			sr_err("Invalid SCPI waveform block size: %u.",
++				block_length);
++			return SR_ERR_DATA;
++		}
++
++		if (t3dso_read_exact(scpi,
++				buf + T3DSO_WF_PREFIX_SIZE,
++				T3DSO_WF_DESC_SIZE) != SR_OK)
++			return SR_ERR;
++
++		if (memcmp(buf + T3DSO_WF_PREFIX_SIZE,
++				"WAVEDESC", 8)) {
++			sr_err("Invalid T3DSO waveform descriptor.");
++			return SR_ERR_DATA;
++		}
++
++		ret = T3DSO_WF_HEADER_SIZE;
++
++		sr_dbg("SCPI waveform block: length=%u header=%d.",
++			block_length, ret);
++	} else {
++		/* Accumulate the header across partial transport reads. */
++		ret = 0;
++		while (ret < SIGLENT_HEADER_SIZE) {
++			int n;
++
++			n = sr_scpi_read_data(scpi, buf + ret,
++				SIGLENT_HEADER_SIZE - ret);
++
++			sr_dbg("Analog header fragment: received=%d accumulated=%d expected=%d",
++				n, ret, SIGLENT_HEADER_SIZE);
++
++			if (n <= 0 || n > SIGLENT_HEADER_SIZE - ret) {
++				sr_err("Read error while reading data header.");
++				return SR_ERR;
++			}
++
++			ret += n;
++		}
+ 	}
+ 	sr_dbg("Device returned %i bytes.", ret);
+ 	devc->num_header_bytes += ret;
+@@ -424,6 +540,47 @@
+ 
+ 	devc->block_header_size = desc_length + 15;
+ 	devc->num_samples = data_length;
++
++	if (t3dso_analog_screen(devc)) {
++		uint32_t payload_length;
++		uint32_t sample_count;
++
++		if (desc_length != T3DSO_WF_DESC_SIZE) {
++			sr_err("Unexpected WAVEDESC size: %d.",
++				desc_length);
++			return SR_ERR_DATA;
++		}
++
++		payload_length = block_length - desc_length;
++
++		memcpy(&sample_count, buf + 116,
++			sizeof(sample_count));
++
++		sr_dbg("SCPI waveform: payload=%u array=%ld count=%u.",
++			payload_length, data_length, sample_count);
++
++		if (payload_length == 0) {
++			/*
++			 * Descriptor-only response. The sample
++			 * count may still describe an older record.
++			 */
++			if (t3dso_read_waveform_end(scpi) != SR_OK)
++				return SR_ERR;
++
++			devc->num_samples = 0;
++
++			sr_dbg("SCPI waveform contains no samples.");
++		} else {
++			if (payload_length != data_length ||
++					payload_length != sample_count) {
++				sr_err("Inconsistent waveform lengths.");
++				return SR_ERR_DATA;
++			}
++
++			devc->num_samples = payload_length;
++		}
++	}
++
+ 
+ 	sr_dbg("Received data block header: '%s' -> block length %d.", buf, ret);
+ 
+@@ -656,17 +813,7 @@
+ 				gint64 deadline = started + 5000000;
+ 				unsigned int retries = 0;
+ 
+-				while (len > 0 && (devc->num_samples == 0 ||
+-						sr_scpi_read_complete(scpi))) {
+-					sr_dbg("Analog readiness: declared samples=%lu, response complete=%d.",
+-						(unsigned long)devc->num_samples,
+-						sr_scpi_read_complete(scpi));
+-					if (!sr_scpi_read_complete(scpi)) {
+-						sr_err("Empty waveform response not complete.");
+-						len = SR_ERR;
+-						break;
+-					}
+-
++				while (len > 0 && devc->num_samples == 0) {
+ 					if (g_get_monotonic_time() >= deadline) {
+ 						sr_err("Analog readiness timeout.");
+ 						len = SR_ERR;
+@@ -697,7 +844,7 @@
+ 			if (len == 0)
+ 				/* Still reading the header. */
+ 				return TRUE;
+-			if (len == -1) {
++			if (len < 0) {
+ 				sr_err("Read error, aborting capture.");
+ 				packet.type = SR_DF_FRAME_END;
+ 				sr_session_send(sdi, &packet);
+@@ -823,7 +970,10 @@
+ 				sr_dbg("Analog capture: received %" PRIu64 " samples.",
+ 					received);
+ 
+-				if (!sr_scpi_read_complete(scpi)) {
++				if (t3dso_analog_screen(devc)) {
++					if (t3dso_read_waveform_end(scpi) != SR_OK)
++						goto analog_read_error;
++				} else if (!sr_scpi_read_complete(scpi)) {
+ 					sr_err("Analog transfer not complete.");
+ 					goto analog_read_error;
+ 				}

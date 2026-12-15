@@ -1,0 +1,34 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -392,6 +392,31 @@
+ 	sr_dbg("Device returned %i bytes.", ret);
+ 	devc->num_header_bytes += ret;
+ 	buf += block_offset; /* Skip to start descriptor block. */
++
++	/* Diagnostic WAVEDESC fields. */
++	if (t3dso_analog_screen(devc)) {
++		uint32_t wave_count;
++		float vertical_gain, vertical_offset;
++		float horiz_interval;
++		double horiz_offset;
++
++		memcpy(&wave_count, buf + 116, 4);
++		memcpy(&vertical_gain, buf + 156, 4);
++		memcpy(&vertical_offset, buf + 160, 4);
++		memcpy(&horiz_interval, buf + 176, 4);
++		memcpy(&horiz_offset, buf + 180, 8);
++
++		sr_dbg("WAVEDESC: count=%u gain=%.12g offset=%.12g",
++			wave_count, vertical_gain, vertical_offset);
++
++		sr_dbg("WAVEDESC: interval=%.12g horiz_offset=%.12g",
++			horiz_interval, horiz_offset);
++
++		if (horiz_interval > 0)
++			sr_dbg("WAVEDESC: samplerate=%.12g",
++				1.0 / (double)horiz_interval);
++	}
++
+ 
+ 	/* Parse WaveDescriptor header. */
+ 	memcpy(&desc_length, buf + 36, 4); /* Descriptor block length */

@@ -1,0 +1,97 @@
+--- a/src/hardware/siglent-sds/protocol.h
++++ b/src/hardware/siglent-sds/protocol.h
+@@ -114,7 +114,7 @@
+ 	uint64_t memory_depth_analog;
+ 	uint64_t memory_depth_digital;
+ 	long block_header_size;
+-	float samplerate;
++	uint64_t samplerate;
+ 
+ 	/* Device settings */
+ 	gboolean analog_channels[MAX_ANALOG_CHANNELS];
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -738,6 +738,74 @@
+ 					devc->model->series->buffer_samples,
+ 					devc->memory_depth_analog, expected);
+ 
++				/*
++				 * Use the descriptor of the actual waveform,
++				 * not the cached depth of the previous record.
++				 */
++				if (t3dso_analog_screen(devc)) {
++					float interval;
++					double rate;
++					double nominal;
++					double timebase;
++					uint64_t actual_rate;
++
++					memcpy(&interval,
++						devc->buffer + 15 + 176,
++						sizeof(interval));
++
++					if (!isfinite(interval) || interval <= 0)
++						goto analog_read_error;
++
++					rate = 1.0 / (double)interval;
++
++					/*
++					 * TDIV is stored as float. Recover its
++					 * decimal precision before calculation.
++					 */
++					char tdiv[64];
++
++					g_ascii_formatd(tdiv, sizeof(tdiv),
++						"%.7g", devc->timebase);
++
++					timebase = g_ascii_strtod(tdiv, NULL);
++
++					if (!isfinite(timebase) || timebase <= 0)
++						goto analog_read_error;
++
++					nominal = (double)expected /
++						(timebase *
++						devc->model->series->num_horizontal_divs);
++
++					/*
++					 * Accept the nominal rate only when
++					 * consistent with WAVEDESC precision.
++					 */
++					if (fabs(nominal - rate) / rate <= 1e-6)
++						actual_rate = (uint64_t)round(nominal);
++					else
++						actual_rate = (uint64_t)round(rate);
++
++					if (!actual_rate)
++						goto analog_read_error;
++
++					sr_dbg("Analog timing: descriptor=%.12g nominal=%.12g selected=%"
++						PRIu64 ".",
++						rate, nominal, actual_rate);
++
++					devc->memory_depth_analog = expected;
++
++					if (devc->samplerate != actual_rate) {
++						devc->samplerate = actual_rate;
++
++						sr_dbg("Publishing samplerate: %" PRIu64 ".",
++							actual_rate);
++
++						sr_session_send_meta(sdi,
++							SR_CONF_SAMPLERATE,
++							g_variant_new_uint64(actual_rate));
++					}
++				}
++
+ 				while (received < expected) {
+ 					int n;
+ 					int request = MIN(expected - received, 65536);
+@@ -1188,7 +1256,7 @@
+ 
+ 	sr_dbg("Current timebase: %g.", devc->timebase);
+ 	devc->samplerate = devc->memory_depth_analog / (devc->timebase * devc->model->series->num_horizontal_divs);
+-	sr_dbg("Current samplerate: %0f.", devc->samplerate);
++	sr_dbg("Current samplerate: %" PRIu64 ".", devc->samplerate);
+ 	sr_dbg("Current memory depth: %lu.", devc->memory_depth_analog);
+ 
+ 	return SR_OK;

@@ -1,0 +1,11 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -437,7 +437,7 @@
+ 			*data = g_variant_new_string("History");
+ 		break;
+ 	case SR_CONF_SAMPLERATE:
+-		siglent_sds_get_dev_cfg_horizontal(sdi);
++		/* Do not issue SCPI queries during waveform transfers. */
+ 		*data = g_variant_new_uint64(devc->samplerate);
+ 		break;
+ 	case SR_CONF_TRIGGER_SOURCE:

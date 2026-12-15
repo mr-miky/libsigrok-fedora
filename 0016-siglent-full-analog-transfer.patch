@@ -1,0 +1,98 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -565,6 +565,87 @@
+ 				return TRUE;
+ 			}
+ 
++			if (devc->model->series->protocol == ESERIES) {
++				uint64_t received = 0;
++				uint64_t expected = devc->num_samples;
++				float *samples;
++				float vdiv = devc->vdiv[ch->index];
++				float offset = devc->vert_offset[ch->index];
++				float vdivlog = log10f(vdiv);
++				int digits = -(int)vdivlog + (vdivlog < 0.0);
++
++				sr_dbg("Analog capture: expecting %" PRIu64 " samples.",
++					expected);
++
++				if (!expected || expected > devc->memory_depth_analog)
++					goto analog_read_error;
++
++				while (received < expected) {
++					int n;
++					int request = MIN(expected - received, 65536);
++
++					n = sr_scpi_read_data(scpi,
++						(char *)devc->buffer + received,
++						request);
++
++					if (n <= 0 || n > request)
++						goto analog_read_error;
++
++					received += n;
++				}
++
++				sr_dbg("Analog capture: received %" PRIu64 " samples.",
++					received);
++
++				if (!sr_scpi_read_complete(scpi)) {
++					sr_err("Analog transfer not complete.");
++					goto analog_read_error;
++				}
++
++				samples = g_new(float, expected);
++
++				for (uint64_t k = 0; k < expected; k++) {
++					float voltage =
++						(float)((int8_t *)devc->buffer)[k] / 25;
++					samples[k] = vdiv * voltage - offset;
++				}
++
++				sr_analog_init(&analog, &encoding,
++					&meaning, &spec, digits);
++
++				analog.meaning->channels = g_slist_append(NULL, ch);
++				analog.num_samples = expected;
++				analog.data = samples;
++				analog.meaning->mq = SR_MQ_VOLTAGE;
++				analog.meaning->unit = SR_UNIT_VOLT;
++				analog.meaning->mqflags = 0;
++
++				devc->num_header_bytes = 0;
++				devc->num_block_bytes = 0;
++				devc->num_block_read = 0;
++
++				sr_dbg("Transfer has been completed.");
++
++				packet.type = SR_DF_ANALOG;
++				packet.payload = &analog;
++				sr_session_send(sdi, &packet);
++
++				g_slist_free(analog.meaning->channels);
++				g_free(samples);
++
++				goto analog_read_done;
++
++analog_read_error:
++				sr_err("Analog transfer failed: received %" PRIu64
++					" of %" PRIu64 " samples.", received, expected);
++				packet.type = SR_DF_FRAME_END;
++				sr_session_send(sdi, &packet);
++				sdi->driver->dev_acquisition_stop(sdi);
++				return TRUE;
++
++analog_read_done:
++				;
++			} else {
+ 			do {
+ 				read_complete = FALSE;
+ 				if (devc->num_block_bytes > devc->num_samples) {
+@@ -636,6 +717,7 @@
+ 						devc->num_block_bytes, devc->num_samples);
+ 				}
+ 			} while (!read_complete);
++			}
+ 
+ 			if (devc->channel_entry->next) {
+ 				/* We got the frame for this channel, now get the next channel. */

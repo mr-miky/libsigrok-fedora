@@ -1,0 +1,63 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -562,8 +562,7 @@
+ 				return TRUE;
+ 
+ 			if (ret == SR_OK) {
+-				sr_dbg("Analog readiness test: waiting 200 ms.");
+-				g_usleep(200000);
++
+ 			}
+ 
+ 			if (ret != SR_OK ||
+@@ -622,6 +621,50 @@
+ 
+ 			sr_dbg("New block with header expected.");
+ 			len = siglent_sds_read_header(sdi);
++
++			/*
++			 * INR may signal acquisition before waveform
++			 * data becomes available.
++			 */
++			if (t3dso_analog_screen(devc)) {
++				gint64 started = g_get_monotonic_time();
++				gint64 deadline = started + 5000000;
++				unsigned int retries = 0;
++
++				while (len > 0 && devc->num_samples == 0) {
++					if (!sr_scpi_read_complete(scpi)) {
++						sr_err("Empty waveform response not complete.");
++						len = SR_ERR;
++						break;
++					}
++
++					if (g_get_monotonic_time() >= deadline) {
++						sr_err("Analog readiness timeout.");
++						len = SR_ERR;
++						break;
++					}
++
++					retries++;
++
++					sr_dbg("Analog waveform not ready: retry %u.",
++						retries);
++
++					g_usleep(10000);
++
++					if (siglent_sds_channel_start(sdi) != SR_OK) {
++						len = SR_ERR;
++						break;
++					}
++
++					len = siglent_sds_read_header(sdi);
++				}
++
++				if (len > 0 && devc->num_samples > 0)
++					sr_dbg("Analog waveform ready: retries=%u elapsed=%"
++						G_GINT64_FORMAT " us.",
++						retries,
++						g_get_monotonic_time() - started);
++			}
+ 			if (len == 0)
+ 				/* Still reading the header. */
+ 				return TRUE;

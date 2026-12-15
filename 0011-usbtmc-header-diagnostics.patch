@@ -1,0 +1,21 @@
+--- a/src/scpi/scpi_usbtmc_libusb.c
++++ b/src/scpi/scpi_usbtmc_libusb.c
+@@ -559,5 +559,18 @@
+ 	if (usbtmc_bulk_in_header_read(data, msg_id, uscpi->bTag, &message_size,
+ 	                               transfer_attributes) != SR_OK) {
++		const uint8_t *p = data;
++		sr_err("USBTMC DIAG: received=%d expected MsgID=%u bTag=%u",
++			transferred, (unsigned)msg_id, (unsigned)uscpi->bTag);
++		sr_err("USBTMC DIAG: RX header:"
++			" %02x %02x %02x %02x"
++			" %02x %02x %02x %02x"
++			" %02x %02x %02x %02x",
++			(unsigned)p[0], (unsigned)p[1],
++			(unsigned)p[2], (unsigned)p[3],
++			(unsigned)p[4], (unsigned)p[5],
++			(unsigned)p[6], (unsigned)p[7],
++			(unsigned)p[8], (unsigned)p[9],
++			(unsigned)p[10], (unsigned)p[11]);
+ 		sr_err("USBTMC invalid bulk in header.");
+ 		return SR_ERR;
+ 	}

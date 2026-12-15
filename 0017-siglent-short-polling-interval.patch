@@ -1,0 +1,11 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -890,7 +890,7 @@
+ 		break;
+ 	}
+ 
+-	sr_scpi_source_add(sdi->session, scpi, G_IO_IN, 7000,
++	sr_scpi_source_add(sdi->session, scpi, G_IO_IN, 10,
+ 		siglent_sds_receive, (void *) sdi);
+ 
+ 	std_session_send_df_header(sdi);
