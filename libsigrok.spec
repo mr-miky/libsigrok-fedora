@@ -1,6 +1,6 @@
 Name:           libsigrok
 Version:        0.5.2
-Release:        17.2.t3dso%{?dist}
+Release:        17.3.t3dso%{?dist}
 Summary:        Basic hardware access drivers for logic analyzers
 # Combined GPLv3+ and GPLv2+ and BSD
 # Automatically converted from old format: GPLv3+ - review is highly recommended.
@@ -13,6 +13,7 @@ Patch0:         libsigrok-0.5.2-lto.patch
 Patch1:         0001-t3dso1204-model.patch
 Patch2:         0002-t3dso1204-udev.patch
 Patch3:         0003-fix-digital-transfer.patch
+Patch4:         0004-t3dso-dat2-full-record.patch
 
 BuildRequires:  gcc-c++
 BuildRequires:  glib2-devel
@@ -123,6 +124,10 @@ find %{buildroot} -name '*.la' -exec rm -f {} ';'
 
 
 %changelog
+* Tue Dec 15 2026 Michele - 0.5.2-17.3.t3dso
+- Request full digital record and validate T3DSO DAT2 framing.
+- Correct post-trigger delay units.
+
 * Fri Jan 16 2026 Fedora Release Engineering <releng@fedoraproject.org> - 0.5.2-17
 - Rebuilt for https://fedoraproject.org/wiki/Fedora_44_Mass_Rebuild
 
