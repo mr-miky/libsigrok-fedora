@@ -1,0 +1,174 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1540,9 +1540,9 @@
+ 
+ /* Read a definite-length SCPI BYTE block. PR #245 expects LF LF after
+  * WAV:DATA?. Enforce that framing rather than guessing or padding. */
+-static int e11_read_record(const struct sr_dev_inst *sdi)
++static int e11_read_record(const struct sr_dev_inst *sdi,
++		unsigned char *buffer, unsigned int expected)
+ {
+-	struct dev_context *devc = sdi->priv;
+ 	struct sr_scpi_dev_inst *scpi = sdi->conn;
+ 	char prefix[2], digits[9], tail[2];
+ 	unsigned int i, ndigits, count = 0;
+@@ -1564,11 +1564,12 @@
+ 			return SR_ERR_DATA;
+ 		count = count * 10 + digits[i] - '0';
+ 	}
+-	sr_dbg("E11 BYTE block: %u bytes, expected %" PRIu64 ".", count,
+-		devc->num_samples);
+-	if (count != devc->num_samples || count > (unsigned int)devc->model->series->buffer_samples)
++	sr_dbg("E11 BYTE block: %u bytes, expected %u.", count, expected);
++	if (count != expected) {
++		sr_err("E11 unexpected page length: %u instead of %u.", count, expected);
+ 		return SR_ERR_DATA;
+-	if (t3dso_read_exact(scpi, (char *)devc->buffer, count) != SR_OK ||
++	}
++	if (t3dso_read_exact(scpi, (char *)buffer, count) != SR_OK ||
+ 			t3dso_read_exact(scpi, tail, sizeof(tail)) != SR_OK)
+ 		return SR_ERR;
+ 	if (tail[0] != '\n' || tail[1] != '\n' ||
+@@ -1580,13 +1581,19 @@
+ 	return SR_OK;
+ }
+ 
++/* Bound our staging allocations, including the reusable BYTE page.
++ * This is a host memory policy, not an instrument memory-depth limit. */
++#define E11_STAGING_LIMIT (256ULL * 1024 * 1024)
++
+ /* Refresh record geometry only after SINGLE has completed. */
+-static int e11_prepare_geometry(const struct sr_dev_inst *sdi)
++static int e11_prepare_geometry(const struct sr_dev_inst *sdi,
++		unsigned int *page_samples)
+ {
+ 	struct dev_context *devc = sdi->priv;
+ 	uint64_t initial_rate = devc->samplerate;
+ 	double points;
+ 	int max_points;
++	uint64_t staged_bytes;
+ 
+ 	if (e11_read_rate(sdi) != SR_OK)
+ 		return SR_ERR_DATA;
+@@ -1594,14 +1601,23 @@
+ 		sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
+ 			g_variant_new_uint64(devc->samplerate));
+ 	if (sr_scpi_get_double(sdi->conn, "ACQ:POIN?", &points) != SR_OK ||
+-			!isfinite(points) || points < 1 || points > devc->model->series->buffer_samples ||
++			!isfinite(points) || points < 1 || points > E11_STAGING_LIMIT ||
+ 			floor(points) != points ||
+ 			sr_scpi_get_int(sdi->conn, "WAV:MAXP?", &max_points) != SR_OK ||
+-			max_points < points) {
+-		sr_err("E11 HD03 requires at most 1 Mpoint per channel.");
++			max_points <= 0) {
++		sr_err("E11 invalid record geometry or record exceeds staging limit.");
+ 		return SR_ERR_DATA;
+ 	}
+ 	devc->num_samples = (uint64_t)points;
++	*page_samples = (unsigned int)MIN(devc->num_samples, (uint64_t)max_points);
++	staged_bytes = devc->num_samples * sizeof(float) * devc->e11_channel_count;
++	if (staged_bytes + *page_samples > E11_STAGING_LIMIT) {
++		sr_err("E11 staging requires %" PRIu64 " bytes; limit is 256 MiB.",
++			staged_bytes + *page_samples);
++		return SR_ERR_DATA;
++	}
++	sr_dbg("E11 record: %" PRIu64 " samples/channel, page %u, %u channels.",
++		devc->num_samples, *page_samples, devc->e11_channel_count);
+ 	return SR_OK;
+ }
+ 
+@@ -1621,13 +1637,31 @@
+ 		return SR_ERR_DATA;
+ 	if (sr_scpi_send(sdi->conn, "WAV:SOUR C%d", ch->index + 1) != SR_OK ||
+ 			sr_scpi_send(sdi->conn, "WAV:WIDT BYTE") != SR_OK ||
+-			e11_expect(sdi, "WAV:WIDT?", "BYTE") != SR_OK ||
+-			sr_scpi_send(sdi->conn, "WAV:STAR 0") != SR_OK ||
+-			sr_scpi_send(sdi->conn, "WAV:POIN %u", (unsigned int)devc->num_samples) != SR_OK)
++			e11_expect(sdi, "WAV:WIDT?", "BYTE") != SR_OK)
+ 		return SR_ERR;
+ 	return SR_OK;
+ }
+ 
++/* Verify both page parameters before requesting the binary payload. */
++static int e11_read_page(const struct sr_dev_inst *sdi, unsigned char *buffer,
++		uint64_t offset, unsigned int count)
++{
++	double actual_start, actual_count;
++
++	if (sr_scpi_send(sdi->conn, "WAV:STAR %" PRIu64, offset) != SR_OK ||
++			sr_scpi_send(sdi->conn, "WAV:POIN %u", count) != SR_OK ||
++			sr_scpi_get_double(sdi->conn, "WAV:STAR?", &actual_start) != SR_OK ||
++			sr_scpi_get_double(sdi->conn, "WAV:POIN?", &actual_count) != SR_OK)
++		return SR_ERR;
++	if (actual_start != (double)offset || actual_count != (double)count) {
++		sr_err("E11 page readback mismatch at offset %" PRIu64 ", count %u.",
++			offset, count);
++		return SR_ERR_DATA;
++	}
++	sr_dbg("E11 page: offset %" PRIu64 ", count %u.", offset, count);
++	return e11_read_record(sdi, buffer, count);
++}
++
+ SR_PRIV int siglent_e11_stop(struct sr_dev_inst *sdi)
+ {
+ 	struct dev_context *devc = sdi->priv;
+@@ -1656,8 +1690,9 @@
+ 	struct sr_analog_spec spec;
+ 	struct sr_channel *ch;
+ 	float *samples[MAX_ANALOG_CHANNELS] = { NULL };
+-	unsigned int c;
+-	uint64_t i;
++	unsigned char *page = NULL;
++	unsigned int c, i, page_samples, count;
++	uint64_t offset;
+ 	char *state = NULL;
+ 	int ret;
+ 	(void)fd;
+@@ -1696,19 +1731,32 @@
+ 		goto fail;
+ 	}
+ 	devc->e11_pending = FALSE;
+-	if (e11_prepare_geometry(sdi) != SR_OK)
++	if (e11_prepare_geometry(sdi, &page_samples) != SR_OK)
++		goto fail;
++	page = g_try_malloc(page_samples);
++	if (!page)
+ 		goto fail;
+ 	/* Stage every channel before publishing any part of the frame. */
+ 	for (c = 0; c < devc->e11_channel_count; c++) {
+-		ch = devc->e11_channels[c];
+ 		samples[c] = g_try_malloc_n(devc->num_samples, sizeof(float));
+-		if (!samples[c] || e11_prepare_record(sdi, ch) != SR_OK ||
+-				e11_read_record(sdi) != SR_OK)
++		if (!samples[c])
++			goto fail;
++	}
++	for (c = 0; c < devc->e11_channel_count; c++) {
++		ch = devc->e11_channels[c];
++		if (e11_prepare_record(sdi, ch) != SR_OK)
+ 			goto fail;
+-		for (i = 0; i < devc->num_samples; i++)
+-			samples[c][i] = devc->vdiv[ch->index] *
+-				((int8_t)devc->buffer[i] / 30.0f) - devc->vert_offset[ch->index];
++		for (offset = 0; offset < devc->num_samples; offset += count) {
++			count = (unsigned int)MIN((uint64_t)page_samples,
++				devc->num_samples - offset);
++			if (e11_read_page(sdi, page, offset, count) != SR_OK)
++				goto fail;
++			for (i = 0; i < count; i++)
++				samples[c][offset + i] = devc->vdiv[ch->index] *
++					((int8_t)page[i] / 30.0f) - devc->vert_offset[ch->index];
++		}
+ 	}
++	g_free(page);
+ 	packet.type = SR_DF_FRAME_BEGIN;
+ 	packet.payload = NULL;
+ 	sr_session_send(sdi, &packet);
+@@ -1735,6 +1783,7 @@
+ 	return TRUE;
+ fail:
+ 	g_free(state);
++	g_free(page);
+ 	for (c = 0; c < MAX_ANALOG_CHANNELS; c++)
+ 		g_free(samples[c]);
+ 	sr_err("E11 acquisition failed; no waveform published. Reconnect if transfer failed.");
