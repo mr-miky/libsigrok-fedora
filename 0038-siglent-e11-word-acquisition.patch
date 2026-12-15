@@ -1,0 +1,100 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1538,7 +1538,7 @@
+ 	return SR_ERR_DATA;
+ }
+ 
+-/* Read a definite-length SCPI BYTE block. PR #245 expects LF LF after
++/* Read a definite-length SCPI WORD block. PR #245 expects LF LF after
+  * WAV:DATA?. Enforce that framing rather than guessing or padding. */
+ static int e11_read_record(const struct sr_dev_inst *sdi,
+ 		unsigned char *buffer, unsigned int expected)
+@@ -1564,7 +1564,7 @@
+ 			return SR_ERR_DATA;
+ 		count = count * 10 + digits[i] - '0';
+ 	}
+-	sr_dbg("E11 BYTE block: %u bytes, expected %u.", count, expected);
++	sr_dbg("E11 WORD block: %u bytes, expected %u.", count, expected);
+ 	if (count != expected) {
+ 		sr_err("E11 unexpected page length: %u instead of %u.", count, expected);
+ 		return SR_ERR_DATA;
+@@ -1581,9 +1581,10 @@
+ 	return SR_OK;
+ }
+ 
+-/* Bound our staging allocations, including the reusable BYTE page.
++/* Bound our staging allocations, including the reusable WORD page.
+  * This is a host memory policy, not an instrument memory-depth limit. */
+ #define E11_STAGING_LIMIT (256ULL * 1024 * 1024)
++#define E11_WORD_BYTES 2U
+ 
+ /* Refresh record geometry only after SINGLE has completed. */
+ static int e11_prepare_geometry(const struct sr_dev_inst *sdi,
+@@ -1603,6 +1604,8 @@
+ 	if (sr_scpi_get_double(sdi->conn, "ACQ:POIN?", &points) != SR_OK ||
+ 			!isfinite(points) || points < 1 || points > E11_STAGING_LIMIT ||
+ 			floor(points) != points ||
++			sr_scpi_send(sdi->conn, "WAV:WIDT WORD") != SR_OK ||
++			e11_expect(sdi, "WAV:WIDT?", "WORD") != SR_OK ||
+ 			sr_scpi_get_int(sdi->conn, "WAV:MAXP?", &max_points) != SR_OK ||
+ 			max_points <= 0) {
+ 		sr_err("E11 invalid record geometry or record exceeds staging limit.");
+@@ -1611,9 +1614,9 @@
+ 	devc->num_samples = (uint64_t)points;
+ 	*page_samples = (unsigned int)MIN(devc->num_samples, (uint64_t)max_points);
+ 	staged_bytes = devc->num_samples * sizeof(float) * devc->e11_channel_count;
+-	if (staged_bytes + *page_samples > E11_STAGING_LIMIT) {
++	if (staged_bytes + (uint64_t)*page_samples * E11_WORD_BYTES > E11_STAGING_LIMIT) {
+ 		sr_err("E11 staging requires %" PRIu64 " bytes; limit is 256 MiB.",
+-			staged_bytes + *page_samples);
++			staged_bytes + (uint64_t)*page_samples * E11_WORD_BYTES);
+ 		return SR_ERR_DATA;
+ 	}
+ 	sr_dbg("E11 record: %" PRIu64 " samples/channel, page %u, %u channels.",
+@@ -1636,8 +1639,8 @@
+ 			!isfinite(devc->vert_offset[ch->index]))
+ 		return SR_ERR_DATA;
+ 	if (sr_scpi_send(sdi->conn, "WAV:SOUR C%d", ch->index + 1) != SR_OK ||
+-			sr_scpi_send(sdi->conn, "WAV:WIDT BYTE") != SR_OK ||
+-			e11_expect(sdi, "WAV:WIDT?", "BYTE") != SR_OK)
++			sr_scpi_send(sdi->conn, "WAV:WIDT WORD") != SR_OK ||
++			e11_expect(sdi, "WAV:WIDT?", "WORD") != SR_OK)
+ 		return SR_ERR;
+ 	return SR_OK;
+ }
+@@ -1659,7 +1662,7 @@
+ 		return SR_ERR_DATA;
+ 	}
+ 	sr_dbg("E11 page: offset %" PRIu64 ", count %u.", offset, count);
+-	return e11_read_record(sdi, buffer, count);
++	return e11_read_record(sdi, buffer, count * E11_WORD_BYTES);
+ }
+ 
+ SR_PRIV int siglent_e11_stop(struct sr_dev_inst *sdi)
+@@ -1733,7 +1736,7 @@
+ 	devc->e11_pending = FALSE;
+ 	if (e11_prepare_geometry(sdi, &page_samples) != SR_OK)
+ 		goto fail;
+-	page = g_try_malloc(page_samples);
++	page = g_try_malloc_n(page_samples, E11_WORD_BYTES);
+ 	if (!page)
+ 		goto fail;
+ 	/* Stage every channel before publishing any part of the frame. */
+@@ -1751,9 +1754,15 @@
+ 				devc->num_samples - offset);
+ 			if (e11_read_page(sdi, page, offset, count) != SR_OK)
+ 				goto fail;
+-			for (i = 0; i < count; i++)
++			for (i = 0; i < count; i++) {
++				/* Signed little-endian WORD, 12 significant bits left aligned.
++				 * Keep the full code: BYTE is the signed high byte. */
++				int32_t code = page[2 * i] | ((uint32_t)page[2 * i + 1] << 8);
++				if (code >= 32768)
++					code -= 65536;
+ 				samples[c][offset + i] = devc->vdiv[ch->index] *
+-					((int8_t)page[i] / 30.0f) - devc->vert_offset[ch->index];
++					(code / 7680.0f) - devc->vert_offset[ch->index];
++			}
+ 		}
+ 	}
+ 	g_free(page);
