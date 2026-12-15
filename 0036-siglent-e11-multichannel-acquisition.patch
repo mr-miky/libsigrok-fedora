@@ -1,0 +1,238 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1581,38 +1581,49 @@
+ }
+ 
+ /* Refresh record geometry only after SINGLE has completed. */
+-static int e11_prepare_record(const struct sr_dev_inst *sdi, struct sr_channel *ch)
++static int e11_prepare_geometry(const struct sr_dev_inst *sdi)
+ {
+ 	struct dev_context *devc = sdi->priv;
+ 	uint64_t initial_rate = devc->samplerate;
+ 	double points;
+ 	int max_points;
+-	char cmd[32];
+-	gboolean enabled;
+ 
+-	g_snprintf(cmd, sizeof(cmd), "C%d:TRA?", ch->index + 1);
+-	if (sr_scpi_get_bool(sdi->conn, cmd, &enabled) != SR_OK || !enabled)
+-		return SR_ERR_ARG;
+-	if (e11_channel_float(sdi, ch->index, "VDIV", &devc->vdiv[ch->index]) != SR_OK ||
+-			e11_channel_float(sdi, ch->index, "OFST", &devc->vert_offset[ch->index]) != SR_OK ||
+-			!isfinite(devc->vdiv[ch->index]) || devc->vdiv[ch->index] <= 0 ||
+-			!isfinite(devc->vert_offset[ch->index]) || e11_read_rate(sdi) != SR_OK ||
+-			devc->samplerate != initial_rate)
++	if (e11_read_rate(sdi) != SR_OK)
+ 		return SR_ERR_DATA;
++	if (devc->samplerate != initial_rate)
++		sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
++			g_variant_new_uint64(devc->samplerate));
+ 	if (sr_scpi_get_double(sdi->conn, "ACQ:POIN?", &points) != SR_OK ||
+ 			!isfinite(points) || points < 1 || points > devc->model->series->buffer_samples ||
+ 			floor(points) != points ||
+ 			sr_scpi_get_int(sdi->conn, "WAV:MAXP?", &max_points) != SR_OK ||
+ 			max_points < points) {
+-		sr_err("E11 HD02 requires a record of at most 1 Mpoint and one waveform block.");
++		sr_err("E11 HD03 requires at most 1 Mpoint per channel.");
+ 		return SR_ERR_DATA;
+ 	}
+ 	devc->num_samples = (uint64_t)points;
++	return SR_OK;
++}
++
++static int e11_prepare_record(const struct sr_dev_inst *sdi, struct sr_channel *ch)
++{
++	struct dev_context *devc = sdi->priv;
++	char cmd[32];
++	gboolean enabled;
++
++	g_snprintf(cmd, sizeof(cmd), "C%d:TRA?", ch->index + 1);
++	if (sr_scpi_get_bool(sdi->conn, cmd, &enabled) != SR_OK || !enabled)
++		return SR_ERR_ARG;
++	if (e11_channel_float(sdi, ch->index, "VDIV", &devc->vdiv[ch->index]) != SR_OK ||
++			e11_channel_float(sdi, ch->index, "OFST", &devc->vert_offset[ch->index]) != SR_OK ||
++			!isfinite(devc->vdiv[ch->index]) || devc->vdiv[ch->index] <= 0 ||
++			!isfinite(devc->vert_offset[ch->index]))
++		return SR_ERR_DATA;
+ 	if (sr_scpi_send(sdi->conn, "WAV:SOUR C%d", ch->index + 1) != SR_OK ||
+ 			sr_scpi_send(sdi->conn, "WAV:WIDT BYTE") != SR_OK ||
+ 			e11_expect(sdi, "WAV:WIDT?", "BYTE") != SR_OK ||
+ 			sr_scpi_send(sdi->conn, "WAV:STAR 0") != SR_OK ||
+-			sr_scpi_send(sdi->conn, "WAV:POIN %u", (unsigned int)points) != SR_OK)
++			sr_scpi_send(sdi->conn, "WAV:POIN %u", (unsigned int)devc->num_samples) != SR_OK)
+ 		return SR_ERR;
+ 	return SR_OK;
+ }
+@@ -1628,7 +1639,7 @@
+ 		if (sr_scpi_send(sdi->conn, "TRIG:STOP") != SR_OK)
+ 			sr_warn("E11 failed to abort SINGLE.");
+ 	}
+-	devc->e11_channel = NULL;
++	devc->e11_channel_count = 0;
+ 	std_session_send_df_end(sdi);
+ 	sr_scpi_source_remove(sdi->session, sdi->conn);
+ 	return SR_OK;
+@@ -1643,13 +1654,15 @@
+ 	struct sr_analog_encoding encoding;
+ 	struct sr_analog_meaning meaning;
+ 	struct sr_analog_spec spec;
+-	struct sr_channel *ch = devc->e11_channel;
++	struct sr_channel *ch;
++	float *samples[MAX_ANALOG_CHANNELS] = { NULL };
++	unsigned int c;
+ 	uint64_t i;
+ 	char *state = NULL;
+ 	int ret;
+ 	(void)fd;
+ 	(void)revents;
+-	if (!devc->e11_active || !ch)
++	if (!devc->e11_active || !devc->e11_channel_count)
+ 		return TRUE;
+ 	if (!devc->e11_pending) {
+ 		devc->e11_pending = TRUE;
+@@ -1683,30 +1696,38 @@
+ 		goto fail;
+ 	}
+ 	devc->e11_pending = FALSE;
+-	if (e11_prepare_record(sdi, ch) != SR_OK)
++	if (e11_prepare_geometry(sdi) != SR_OK)
+ 		goto fail;
+-	if (e11_read_record(sdi) != SR_OK) {
+-		sr_err("E11 transfer failed; no waveform published. Reconnect before retrying.");
+-		siglent_e11_stop(sdi);
+-		return TRUE;
++	/* Stage every channel before publishing any part of the frame. */
++	for (c = 0; c < devc->e11_channel_count; c++) {
++		ch = devc->e11_channels[c];
++		samples[c] = g_try_malloc_n(devc->num_samples, sizeof(float));
++		if (!samples[c] || e11_prepare_record(sdi, ch) != SR_OK ||
++				e11_read_record(sdi) != SR_OK)
++			goto fail;
++		for (i = 0; i < devc->num_samples; i++)
++			samples[c][i] = devc->vdiv[ch->index] *
++				((int8_t)devc->buffer[i] / 30.0f) - devc->vert_offset[ch->index];
+ 	}
+-	for (i = 0; i < devc->num_samples; i++)
+-		devc->data[i] = devc->vdiv[ch->index] *
+-			((int8_t)devc->buffer[i] / 30.0f) - devc->vert_offset[ch->index];
+ 	packet.type = SR_DF_FRAME_BEGIN;
+ 	packet.payload = NULL;
+ 	sr_session_send(sdi, &packet);
+-	sr_analog_init(&analog, &encoding, &meaning, &spec, 6);
+-	meaning.channels = g_slist_append(NULL, ch);
+-	meaning.mq = SR_MQ_VOLTAGE;
+-	meaning.unit = SR_UNIT_VOLT;
+-	meaning.mqflags = 0;
+-	analog.num_samples = devc->num_samples;
+-	analog.data = devc->data;
+-	packet.type = SR_DF_ANALOG;
+-	packet.payload = &analog;
+-	sr_session_send(sdi, &packet);
+-	g_slist_free(meaning.channels);
++	for (c = 0; c < devc->e11_channel_count; c++) {
++		ch = devc->e11_channels[c];
++		sr_analog_init(&analog, &encoding, &meaning, &spec, 6);
++		meaning.channels = g_slist_append(NULL, ch);
++		meaning.mq = SR_MQ_VOLTAGE;
++		meaning.unit = SR_UNIT_VOLT;
++		meaning.mqflags = 0;
++		analog.num_samples = devc->num_samples;
++		analog.data = samples[c];
++		packet.type = SR_DF_ANALOG;
++		packet.payload = &analog;
++		sr_session_send(sdi, &packet);
++		g_slist_free(meaning.channels);
++		g_free(samples[c]);
++		samples[c] = NULL;
++	}
+ 	packet.type = SR_DF_FRAME_END;
+ 	packet.payload = NULL;
+ 	sr_session_send(sdi, &packet);
+@@ -1714,7 +1735,9 @@
+ 	return TRUE;
+ fail:
+ 	g_free(state);
+-	sr_err("E11 acquisition failed; no waveform published.");
++	for (c = 0; c < MAX_ANALOG_CHANNELS; c++)
++		g_free(samples[c]);
++	sr_err("E11 acquisition failed; no waveform published. Reconnect if transfer failed.");
+ 	siglent_e11_stop(sdi);
+ 	return TRUE;
+ }
+@@ -1722,8 +1745,11 @@
+ SR_PRIV int siglent_e11_start(const struct sr_dev_inst *sdi)
+ {
+ 	struct dev_context *devc = sdi->priv;
+-	struct sr_channel *ch = NULL, *candidate;
++	struct sr_channel *candidate;
+ 	GSList *l;
++	unsigned int count = 0, pass;
++	gboolean enabled;
++	char cmd[32];
+ 
+ 	if (devc->e11_active || devc->limit_frames != 1)
+ 		return SR_ERR_ARG;
+@@ -1731,22 +1757,46 @@
+ 		candidate = l->data;
+ 		if (!candidate->enabled)
+ 			continue;
+-		if (ch || candidate->type != SR_CHANNEL_ANALOG)
++		if (candidate->type != SR_CHANNEL_ANALOG || count >= MAX_ANALOG_CHANNELS)
+ 			goto invalid;
+-		ch = candidate;
++		devc->e11_channels[count++] = candidate;
+ 	}
+-	if (!ch)
++	if (!count)
+ 		goto invalid;
++	/* Enable requested channels first so switching channels never turns all off. */
++	for (pass = 0; pass < 2; pass++) {
++		for (l = sdi->channels; l; l = l->next) {
++			candidate = l->data;
++			if (candidate->type != SR_CHANNEL_ANALOG ||
++					!!candidate->enabled != (pass == 0))
++				continue;
++			g_snprintf(cmd, sizeof(cmd), "C%d:TRA?", candidate->index + 1);
++			if (sr_scpi_get_bool(sdi->conn, cmd, &enabled) != SR_OK)
++				return SR_ERR;
++			if (enabled != candidate->enabled) {
++				if (sr_scpi_send(sdi->conn, "C%d:TRA %s", candidate->index + 1,
++						candidate->enabled ? "ON" : "OFF") != SR_OK ||
++						sr_scpi_get_bool(sdi->conn, cmd, &enabled) != SR_OK ||
++						enabled != candidate->enabled) {
++					sr_err("E11 channel %d state not confirmed.", candidate->index + 1);
++					return SR_ERR;
++				}
++			}
++			devc->analog_channels[candidate->index] = enabled;
++		}
++	}
++	if (e11_read_rate(sdi) != SR_OK)
++		return SR_ERR;
+ 	if (sr_scpi_source_add(sdi->session, sdi->conn, G_IO_IN, 10,
+ 			e11_receive, (void *)sdi) != SR_OK)
+ 		return SR_ERR;
+-	devc->e11_channel = ch;
++	devc->e11_channel_count = count;
+ 	devc->e11_pending = FALSE;
+ 	devc->e11_seen_busy = FALSE;
+ 	devc->e11_active = TRUE;
+ 	std_session_send_df_header(sdi);
+ 	return SR_OK;
+ invalid:
+-	sr_err("E11 HD02 requires exactly one enabled analog channel.");
++	sr_err("E11 HD03 requires one to four enabled analog channels.");
+ 	return SR_ERR_ARG;
+ }
+--- a/src/hardware/siglent-sds/protocol.h
++++ b/src/hardware/siglent-sds/protocol.h
+@@ -159,7 +159,8 @@
+ 	gboolean e11_pending;
+ 	gboolean e11_seen_busy;
+ 	gint64 e11_arm_time;
+-	struct sr_channel *e11_channel;
++	struct sr_channel *e11_channels[MAX_ANALOG_CHANNELS];
++	unsigned int e11_channel_count;
+ };
+ 
+ SR_PRIV int siglent_sds_config_set(const struct sr_dev_inst *sdi,
