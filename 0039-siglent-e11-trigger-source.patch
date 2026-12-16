@@ -1,0 +1,72 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1800,6 +1800,60 @@
+ 	return TRUE;
+ }
+ 
++/* Keep the scope's trigger settings unless its EDGE source is disabled. */
++static int e11_validate_trigger_source(const struct sr_dev_inst *sdi,
++		const struct sr_channel *first)
++{
++	struct sr_channel *ch;
++	GSList *l;
++	char *response = NULL;
++	char source[32], target[32];
++	int ret = SR_ERR;
++
++	if (sr_scpi_get_string(sdi->conn, "TRIG:TYPE?", &response) != SR_OK ||
++			!response)
++		goto done;
++	if (g_ascii_strcasecmp(g_strstrip(response), "EDGE")) {
++		sr_dbg("E11 non-EDGE trigger preserved: %s.", response);
++		ret = SR_OK;
++		goto done;
++	}
++	g_free(response);
++	response = NULL;
++	if (sr_scpi_get_string(sdi->conn, "TRIG:EDGE:SOUR?", &response) != SR_OK ||
++			!response)
++		goto done;
++	g_strstrip(response);
++	if (!*response)
++		goto done;
++
++	for (l = sdi->channels; l; l = l->next) {
++		ch = l->data;
++		if (ch->type != SR_CHANNEL_ANALOG)
++			continue;
++		g_snprintf(source, sizeof(source), "C%d", ch->index + 1);
++		if (g_ascii_strcasecmp(response, source))
++			continue;
++		if (ch->enabled)
++			break;
++		g_snprintf(target, sizeof(target), "C%d", first->index + 1);
++		sr_dbg("E11 trigger source %s is disabled: selecting %s.",
++			response, target);
++		if (sr_scpi_send(sdi->conn, "TRIG:EDGE:SOUR %s", target) != SR_OK ||
++				e11_expect(sdi, "TRIG:EDGE:SOUR?", target) != SR_OK)
++			goto done;
++		sr_dbg("E11 trigger source confirmed: %s.", target);
++		ret = SR_OK;
++		goto done;
++	}
++	/* Preserve enabled analog sources, EX and other non-analog sources. */
++	sr_dbg("E11 trigger source preserved: %s.", response);
++	ret = SR_OK;
++done:
++	g_free(response);
++	return ret;
++}
++
+ SR_PRIV int siglent_e11_start(const struct sr_dev_inst *sdi)
+ {
+ 	struct dev_context *devc = sdi->priv;
+@@ -1843,6 +1897,8 @@
+ 			devc->analog_channels[candidate->index] = enabled;
+ 		}
+ 	}
++	if (e11_validate_trigger_source(sdi, devc->e11_channels[0]) != SR_OK)
++		return SR_ERR;
+ 	if (e11_read_rate(sdi) != SR_OK)
+ 		return SR_ERR;
+ 	if (sr_scpi_source_add(sdi->session, sdi->conn, G_IO_IN, 10,
