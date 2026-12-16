@@ -1,0 +1,97 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1867,7 +1867,7 @@
+ 	return ret;
+ }
+ 
+-/* HD11 Probe02: read CH1..CH4 and D0 from the same completed SINGLE.
++/* Read CH1..CH4 and D0 from the same completed SINGLE.
+  * Publish nothing until every channel, descriptor and length has passed.
+  * Identical sample count/rate is required, but sub-sample alignment remains
+  * an instrument-level property to validate with a common test signal. */
+@@ -1897,7 +1897,7 @@
+ 			digital_points > 10000000 || floor(digital_points) != digital_points ||
+ 			e11_read_digital_rate(sdi) != SR_OK)
+ 		goto done;
+-	sr_dbg("E11 HD11 mixed geometry: analog=%" PRIu64 " at %" PRIu64
++	sr_dbg("E11 mixed geometry: analog=%" PRIu64 " at %" PRIu64
+ 		" Hz, D0=%.0f at %" PRIu64 " Hz.", analog_points, analog_rate,
+ 		digital_points, devc->samplerate);
+ 	if (digital_points != (double)analog_points || devc->samplerate != analog_rate ||
+@@ -1905,7 +1905,7 @@
+ 			analog_points * (sizeof(float) * devc->e11_channel_count + 1U) +
+ 			(uint64_t)page_samples * E11_WORD_BYTES +
+ 			((analog_points + 7) / 8) > E11_STAGING_LIMIT) {
+-		sr_err("E11 HD11 mixed sample geometry differs or exceeds memory limit; no frame published.");
++		sr_err("E11 mixed sample geometry differs or exceeds memory limit; no frame published.");
+ 		goto done;
+ 	}
+ 	/* A single sr datafeed stream carries one samplerate for analog and
+@@ -1935,7 +1935,7 @@
+ 					(code / 7680.0f) - devc->vert_offset[ch->index];
+ 			}
+ 		}
+-		sr_dbg("E11 HD11 mixed analog C%d read complete (%" PRIu64
++		sr_dbg("E11 mixed analog C%d read complete (%" PRIu64
+ 			" samples, channel %u/%u).", ch->index + 1, analog_points,
+ 			c + 1, devc->e11_channel_count);
+ 	}
+@@ -1961,12 +1961,11 @@
+ 		if (i && unpacked[i] != unpacked[i - 1])
+ 			transitions++;
+ 	}
+-	sr_dbg("E11 HD11 mixed D0 read complete (%" PRIu64 " samples, %u transitions).",
++	sr_dbg("E11 mixed D0 read complete (%" PRIu64 " samples, %u transitions).",
+ 		analog_points, transitions);
+-	/* A stable logic level is valid acquisition data too. Probe02 required
+-	 * transitions solely as a diagnostic constraint for the bench test. */
++	/* A stable logic level is also valid digital acquisition data. */
+ 	if (!transitions)
+-		sr_dbg("E11 HD11 mixed D0 is constant; waveform remains valid.");
++		sr_dbg("E11 mixed D0 is constant; waveform remains valid.");
+ 	/* Data is fully staged, so a failed read cannot leave a partial frame. */
+ 	packet.type = SR_DF_FRAME_BEGIN;
+ 	packet.payload = NULL;
+@@ -1994,10 +1993,12 @@
+ 	packet.type = SR_DF_FRAME_END;
+ 	packet.payload = NULL;
+ 	sr_session_send(sdi, &packet);
+-	sr_dbg("E11 HD11 Probe03 mixed frame published (%u analog channels + D0).",
++	sr_dbg("E11 mixed frame published (%u analog channels + D0).",
+ 		devc->e11_channel_count);
+ 	ret = SR_OK;
+ done:
++	if (ret != SR_OK)
++		sr_err("E11 mixed acquisition failed; no mixed frame published.");
+ 	g_free(page);
+ 	g_free(packed);
+ 	g_free(unpacked);
+@@ -2280,17 +2281,17 @@
+ 			goto invalid;
+ 		devc->e11_channels[count++] = candidate;
+ 	}
+-	/* HD11 Probe02 accepts matching-record mixed CH1..CH4 + D0. */
++	/* Mixed CH1..CH4 + D0 requires matching record geometry. */
+ 	if (!digital && !count)
+ 		goto invalid;
+ 	if (digital && count) {
+ 		if (sr_scpi_get_bool(sdi->conn, "DIG?", &enabled) != SR_OK || !enabled ||
+ 				sr_scpi_get_bool(sdi->conn, "DIG:D0?", &enabled) != SR_OK || !enabled) {
+-			sr_err("E11 HD11 mixed capture requires DIG ON and DIG:D0 ON.");
++			sr_err("E11 mixed capture requires DIG ON and DIG:D0 ON.");
+ 			return SR_ERR_ARG;
+ 		}
+ 		e11_d0_trigger_diagnostics(sdi);
+-		sr_dbg("E11 HD11 mixed capture: %u analog channels + D0 selected.", count);
++		sr_dbg("E11 mixed capture: %u analog channels + D0 selected.", count);
+ 	}
+ 	if (digital && !count) {
+ 		/* No unvalidated DIG ON/OFF commands in the first digital patch. */
+@@ -2344,6 +2345,6 @@
+ 	std_session_send_df_header(sdi);
+ 	return SR_OK;
+ invalid:
+-	sr_err("E11 HD11 supports D0 alone, one to four analog channels, or a mixed acquisition with D0.");
++	sr_err("E11 supports D0 alone, one to four analog channels, or a mixed acquisition with D0.");
+ 	return SR_ERR_ARG;
+ }

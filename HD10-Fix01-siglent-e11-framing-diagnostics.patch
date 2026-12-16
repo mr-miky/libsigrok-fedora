@@ -1,0 +1,70 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1543,17 +1543,31 @@
+ static int e11_read_record(const struct sr_dev_inst *sdi,
+ 		unsigned char *buffer, unsigned int expected, const char *width)
+ {
+ 	struct sr_scpi_dev_inst *scpi = sdi->conn;
+-	char prefix[2], digits[9], tail[2];
++	char prefix[2], extra[3], digits[9], tail[2];
++	const char *framing = "SCPI";
+ 	unsigned int i, ndigits, count = 0;
+ 
+ 	if (sr_scpi_send(scpi, "WAV:DATA?") != SR_OK ||
+ 			sr_scpi_read_begin(scpi) != SR_OK ||
+ 			t3dso_read_exact(scpi, prefix, sizeof(prefix)) != SR_OK)
+ 		return SR_ERR;
++	/* SDS1204X HD can prepend DAT2, to the SCPI definite block.
++	 * Never interpret a DAT2 header as actual waveform payload. */
++	if (prefix[0] == 'D' && prefix[1] == 'A') {
++		if (t3dso_read_exact(scpi, extra, sizeof(extra)) != SR_OK)
++			return SR_ERR;
++		if (memcmp(extra, "T2,", sizeof(extra))) {
++			sr_err("E11 invalid DAT2 waveform prefix.");
++			return SR_ERR_DATA;
++		}
++		framing = "DAT2";
++		if (t3dso_read_exact(scpi, prefix, sizeof(prefix)) != SR_OK)
++			return SR_ERR;
++	}
+ 	if (prefix[0] != '#' || prefix[1] < '1' || prefix[1] > '9') {
+-		sr_err("E11 invalid block prefix: %02x %02x.",
++		sr_err("E11 invalid %s block prefix: %02x %02x.", framing,
+ 			(unsigned char)prefix[0], (unsigned char)prefix[1]);
+ 		return SR_ERR_DATA;
+ 	}
+ 	ndigits = prefix[1] - '0';
+@@ -1561,11 +1575,32 @@
+ 		return SR_ERR;
+ 	for (i = 0; i < ndigits; i++) {
+ 		if (digits[i] < '0' || digits[i] > '9')
+ 			return SR_ERR_DATA;
++		if (count > (G_MAXUINT - (unsigned int)(digits[i] - '0')) / 10) {
++			sr_err("E11 oversized SCPI block length.");
++			return SR_ERR_DATA;
++		}
+ 		count = count * 10 + digits[i] - '0';
+ 	}
+-	sr_dbg("E11 %s block: %u bytes, expected %u.", width, count, expected);
++	sr_dbg("E11 %s %s block: %u bytes, expected %u.",
++		width, framing, count, expected);
++	if (count == 0) {
++		/* The firmware can return DAT2,#9000000000 followed by LF LF.
++		 * Consume and validate the trailer before reporting missing data. */
++		if (t3dso_read_exact(scpi, tail, sizeof(tail)) != SR_OK)
++			return SR_ERR;
++		if (tail[0] != '\n' || tail[1] != '\n' ||
++				(scpi->transport != SCPI_TRANSPORT_RAW_TCP &&
++				 !sr_scpi_read_complete(scpi))) {
++			sr_err("E11 empty waveform with invalid trailer: %02x %02x.",
++				(unsigned char)tail[0], (unsigned char)tail[1]);
++			return SR_ERR_DATA;
++		}
++		sr_err("E11 %s waveform unavailable: %s declared zero bytes (expected %u).",
++			width, framing, expected);
++		return SR_ERR_DATA;
++	}
+ 	if (count != expected) {
+ 		sr_err("E11 unexpected page length: %u instead of %u.", count, expected);
+ 		return SR_ERR_DATA;
+ 	}

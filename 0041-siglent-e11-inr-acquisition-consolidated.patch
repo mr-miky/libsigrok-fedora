@@ -1,0 +1,53 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1826,13 +1826,18 @@
+ 	unsigned int c, i, page_samples, count;
+ 	uint64_t offset;
+ 	char *state = NULL;
+-	int ret;
++	int ret, inr;
+ 	(void)fd;
+ 	(void)revents;
+ 	if (!devc->e11_active || (!devc->e11_channel_count && !devc->e11_digital))
+ 		return TRUE;
+ 	if (!devc->e11_pending) {
++		/* INR is read-to-clear. Discard events from the preceding capture
++		 * before arming SINGLE, so a later bit 0 proves new data. */
++		if (sr_scpi_get_int(sdi->conn, "INR?", &inr) != SR_OK || inr < 0)
++			goto fail;
+ 		devc->e11_pending = TRUE;
++		devc->e11_seen_busy = FALSE;
+ 		devc->e11_arm_time = g_get_monotonic_time();
+ 		if (sr_scpi_send(sdi->conn, "TRIG_MODE SINGLE") != SR_OK)
+ 			goto fail;
+@@ -1855,13 +1860,19 @@
+ 	}
+ 	g_free(state);
+ 	state = NULL;
+-	if (!devc->e11_seen_busy) {
+-		/* Do not publish a possibly stale stopped record. */
++	/* The scope can finish SINGLE before the first status query returns.
++	 * STOP is not proof of fresh data: require INR bit 0, cleared before
++	 * arming, to avoid reading the preceding acquisition. */
++	if (sr_scpi_get_int(sdi->conn, "INR?", &inr) != SR_OK || inr < 0)
++		goto fail;
++	if (!(inr & DEVICE_STATE_DATA_ACQ)) {
+ 		if (g_get_monotonic_time() - devc->e11_arm_time < 3 * G_USEC_PER_SEC)
+ 			return TRUE;
+-		sr_err("E11 SINGLE arm was not observed.");
++		sr_err("E11 SINGLE stopped without a new acquisition (INR=0x%04x).", inr);
+ 		goto fail;
+ 	}
++	if (!devc->e11_seen_busy)
++		sr_dbg("E11 SINGLE fresh acquisition confirmed without busy state (INR=0x%04x).", inr);
+ 	devc->e11_pending = FALSE;
+ 	if (devc->e11_digital) {
+ 		if (e11_read_digital(sdi) != SR_OK)
+@@ -2060,6 +2071,7 @@
+ 	devc->e11_channel_count = count;
+ 	devc->e11_pending = FALSE;
+ 	devc->e11_seen_busy = FALSE;
++	devc->e11_arm_time = 0;
+ 	devc->e11_active = TRUE;
+ 	std_session_send_df_header(sdi);
+ 	return SR_OK;

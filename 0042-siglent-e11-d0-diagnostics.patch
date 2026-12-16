@@ -1,0 +1,111 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1500,9 +1500,15 @@
+ 	struct dev_context *devc = sdi->priv;
+ 	double rate;
+ 
+-	if (sr_scpi_get_double(sdi->conn, "DIG:SRAT?", &rate) != SR_OK ||
+-			!isfinite(rate) || rate < 1 || rate > 1e12)
++	if (sr_scpi_get_double(sdi->conn, "DIG:SRAT?", &rate) != SR_OK) {
++		sr_err("E11 D0 diag: DIG:SRAT? query failed.");
+ 		return SR_ERR_DATA;
++	}
++	sr_dbg("E11 D0 diag: DIG:SRAT? = %.12g.", rate);
++	if (!isfinite(rate) || rate < 1 || rate > 1e12) {
++		sr_err("E11 D0 diag: DIG:SRAT? invalid value %.12g.", rate);
++		return SR_ERR_DATA;
++	}
+ 	devc->samplerate = (uint64_t)(rate + 0.5);
+ 	return SR_OK;
+ }
+@@ -1721,9 +1727,32 @@
+ 	actual_points = e11_le32(desc + 0x74);
+ 	sr_dbg("E11 digital preamble: %u samples, %u payload bytes.",
+ 		actual_points, actual_packed);
+-	if (actual_points != points || actual_packed != packed)
++	if (actual_points != points || actual_packed != packed) {
++		sr_err("E11 D0 diag: WAV:PRE? geometry mismatch: expected %u samples/%u bytes, got %u/%u.",
++			points, packed, actual_points, actual_packed);
+ 		return SR_ERR_DATA;
++	}
+ 	return SR_OK;
++}
++
++/* Preserve the original SCPI sequence and short-circuit evaluation while
++ * identifying which digital stage fails. No retries or timing changes. */
++static int e11_d0_diag_step(int ret, const char *step)
++{
++	if (ret != SR_OK)
++		sr_err("E11 D0 diag: %s failed (ret=%d).", step, ret);
++	return ret;
++}
++
++static gboolean e11_d0_diag_geometry(double start, double points, double expected)
++{
++	sr_dbg("E11 D0 diag: WAV:STAR?=%.12g WAV:POIN?=%.12g expected=%.12g.",
++		start, points, expected);
++	if (start != 0 || points != expected) {
++		sr_err("E11 D0 diag: WAV geometry mismatch.");
++		return FALSE;
++	}
++	return TRUE;
+ }
+ 
+ /* The first E11 digital milestone reads exactly one full D0 record.
+@@ -1740,29 +1769,39 @@
+ 	double points, actual_start, actual_points;
+ 	int ret = SR_ERR;
+ 
+-	if (sr_scpi_get_double(sdi->conn, "DIG:POIN?", &points) != SR_OK ||
+-			!isfinite(points) || points < 1 || points > 8000000 ||
+-			floor(points) != points ||
+-			e11_read_digital_rate(sdi) != SR_OK)
++	if (sr_scpi_get_double(sdi->conn, "DIG:POIN?", &points) != SR_OK) {
++		sr_err("E11 D0 diag: DIG:POIN? query failed.");
++		goto done;
++	}
++	sr_dbg("E11 D0 diag: DIG:POIN? = %.12g.", points);
++	if (!isfinite(points) || points < 1 || points > 8000000 ||
++			floor(points) != points) {
++		sr_err("E11 D0 diag: invalid DIG:POIN? value %.12g.", points);
++		goto done;
++	}
++	if (e11_read_digital_rate(sdi) != SR_OK)
+ 		goto done;
+ 	samples = (unsigned int)points;
+ 	packed_bytes = (samples + 7) / 8;
+ 	packed = g_try_malloc(packed_bytes);
+ 	unpacked = g_try_malloc(samples);
+-	if (!packed || !unpacked)
++	if (!packed || !unpacked) {
++		sr_err("E11 D0 diag: allocation failed (%u samples, %u packed bytes).",
++			samples, packed_bytes);
+ 		goto done;
+-
+-	if (sr_scpi_send(sdi->conn, "WAV:SOUR D0") != SR_OK ||
+-			e11_expect(sdi, "WAV:SOUR?", "D0") != SR_OK ||
+-			sr_scpi_send(sdi->conn, "WAV:WIDT BYTE") != SR_OK ||
+-			e11_expect(sdi, "WAV:WIDT?", "BYTE") != SR_OK ||
+-			sr_scpi_send(sdi->conn, "WAV:STAR 0") != SR_OK ||
+-			sr_scpi_send(sdi->conn, "WAV:POIN %u", samples) != SR_OK ||
+-			sr_scpi_get_double(sdi->conn, "WAV:STAR?", &actual_start) != SR_OK ||
+-			sr_scpi_get_double(sdi->conn, "WAV:POIN?", &actual_points) != SR_OK ||
+-			actual_start != 0 || actual_points != points ||
+-			e11_read_digital_preamble(sdi, samples, packed_bytes) != SR_OK ||
+-			e11_read_record(sdi, packed, packed_bytes, "BYTE") != SR_OK)
++	}
++
++	if (e11_d0_diag_step(sr_scpi_send(sdi->conn, "WAV:SOUR D0"), "WAV:SOUR D0") != SR_OK ||
++			e11_d0_diag_step(e11_expect(sdi, "WAV:SOUR?", "D0"), "WAV:SOUR? D0") != SR_OK ||
++			e11_d0_diag_step(sr_scpi_send(sdi->conn, "WAV:WIDT BYTE"), "WAV:WIDT BYTE") != SR_OK ||
++			e11_d0_diag_step(e11_expect(sdi, "WAV:WIDT?", "BYTE"), "WAV:WIDT? BYTE") != SR_OK ||
++			e11_d0_diag_step(sr_scpi_send(sdi->conn, "WAV:STAR 0"), "WAV:STAR 0") != SR_OK ||
++			e11_d0_diag_step(sr_scpi_send(sdi->conn, "WAV:POIN %u", samples), "WAV:POIN set") != SR_OK ||
++			e11_d0_diag_step(sr_scpi_get_double(sdi->conn, "WAV:STAR?", &actual_start), "WAV:STAR?") != SR_OK ||
++			e11_d0_diag_step(sr_scpi_get_double(sdi->conn, "WAV:POIN?", &actual_points), "WAV:POIN?") != SR_OK ||
++			!e11_d0_diag_geometry(actual_start, actual_points, points) ||
++			e11_d0_diag_step(e11_read_digital_preamble(sdi, samples, packed_bytes), "WAV:PRE?") != SR_OK ||
++			e11_d0_diag_step(e11_read_record(sdi, packed, packed_bytes, "BYTE"), "WAV:DATA?") != SR_OK)
+ 		goto done;
+ 
+ 	/* Packed data is LSB-first: 8 consecutive samples in each byte. */

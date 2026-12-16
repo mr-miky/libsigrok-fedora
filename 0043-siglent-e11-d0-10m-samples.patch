@@ -1,0 +1,10 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1771,6 +1771,6 @@
+ 	}
+ 	sr_dbg("E11 D0 diag: DIG:POIN? = %.12g.", points);
+-	if (!isfinite(points) || points < 1 || points > 8000000 ||
++	if (!isfinite(points) || points < 1 || points > 10000000 ||
+ 			floor(points) != points) {
+ 		sr_err("E11 D0 diag: invalid DIG:POIN? value %.12g.", points);
+ 		goto done;

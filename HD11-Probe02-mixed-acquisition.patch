@@ -1,0 +1,197 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1867,6 +1867,145 @@
+ 	return ret;
+ }
+ 
++/* HD11 Probe02: read CH1..CH4 and D0 from the same completed SINGLE.
++ * Publish nothing until every channel, descriptor and length has passed.
++ * Identical sample count/rate is required, but sub-sample alignment remains
++ * an instrument-level property to validate with a common test signal. */
++static int e11_read_mixed(const struct sr_dev_inst *sdi)
++{
++	struct dev_context *devc = sdi->priv;
++	struct sr_datafeed_packet packet;
++	struct sr_datafeed_analog analog;
++	struct sr_analog_encoding encoding;
++	struct sr_analog_meaning meaning;
++	struct sr_analog_spec spec;
++	struct sr_datafeed_logic logic;
++	struct sr_channel *ch;
++	float *analog_samples[MAX_ANALOG_CHANNELS] = { NULL };
++	unsigned char *page = NULL, *packed = NULL, *unpacked = NULL;
++	unsigned int page_samples, count, packed_bytes, c, i, transitions = 0;
++	uint64_t analog_rate, offset, analog_points;
++	double digital_points, actual_start, actual_points;
++	int ret = SR_ERR;
++
++	if (e11_prepare_geometry(sdi, &page_samples) != SR_OK)
++		goto done;
++	analog_rate = devc->samplerate;
++	analog_points = devc->num_samples;
++	if (sr_scpi_get_double(sdi->conn, "DIG:POIN?", &digital_points) != SR_OK ||
++			!isfinite(digital_points) || digital_points < 1 ||
++			digital_points > 10000000 || floor(digital_points) != digital_points ||
++			e11_read_digital_rate(sdi) != SR_OK)
++		goto done;
++	sr_dbg("E11 HD11 mixed geometry: analog=%" PRIu64 " at %" PRIu64
++		" Hz, D0=%.0f at %" PRIu64 " Hz.", analog_points, analog_rate,
++		digital_points, devc->samplerate);
++	if (digital_points != (double)analog_points || devc->samplerate != analog_rate ||
++			analog_points > G_MAXUINT || analog_points > E11_STAGING_LIMIT ||
++			analog_points * (sizeof(float) * devc->e11_channel_count + 1U) +
++			(uint64_t)page_samples * E11_WORD_BYTES +
++			((analog_points + 7) / 8) > E11_STAGING_LIMIT) {
++		sr_err("E11 HD11 mixed sample geometry differs or exceeds memory limit; no frame published.");
++		goto done;
++	}
++	/* A single sr datafeed stream carries one samplerate for analog and
++	 * logic. Reject mismatches instead of silently resampling either one. */
++	devc->samplerate = analog_rate;
++	page = g_try_malloc_n(page_samples, E11_WORD_BYTES);
++	for (c = 0; c < devc->e11_channel_count; c++)
++		analog_samples[c] = g_try_malloc_n(analog_points, sizeof(float));
++	if (!page)
++		goto done;
++	for (c = 0; c < devc->e11_channel_count; c++)
++		if (!analog_samples[c])
++			goto done;
++	for (c = 0; c < devc->e11_channel_count; c++) {
++		ch = devc->e11_channels[c];
++		if (e11_prepare_record(sdi, ch) != SR_OK)
++			goto done;
++		for (offset = 0; offset < analog_points; offset += count) {
++			count = (unsigned int)MIN((uint64_t)page_samples, analog_points - offset);
++			if (e11_read_page(sdi, page, offset, count) != SR_OK)
++				goto done;
++			for (i = 0; i < count; i++) {
++				int32_t code = page[2 * i] | ((uint32_t)page[2 * i + 1] << 8);
++				if (code >= 32768)
++					code -= 65536;
++				analog_samples[c][offset + i] = devc->vdiv[ch->index] *
++					(code / 7680.0f) - devc->vert_offset[ch->index];
++			}
++		}
++		sr_dbg("E11 HD11 mixed analog C%d read complete (%" PRIu64 " samples).",
++			ch->index + 1, analog_points);
++	}
++	packed_bytes = (unsigned int)((analog_points + 7) / 8);
++	packed = g_try_malloc(packed_bytes);
++	unpacked = g_try_malloc((gsize)analog_points);
++	if (!packed || !unpacked)
++		goto done;
++	if (sr_scpi_send(sdi->conn, "WAV:SOUR D0") != SR_OK ||
++			e11_expect(sdi, "WAV:SOUR?", "D0") != SR_OK ||
++			sr_scpi_send(sdi->conn, "WAV:WIDT BYTE") != SR_OK ||
++			e11_expect(sdi, "WAV:WIDT?", "BYTE") != SR_OK ||
++			sr_scpi_send(sdi->conn, "WAV:STAR 0") != SR_OK ||
++			sr_scpi_send(sdi->conn, "WAV:POIN %u", (unsigned int)analog_points) != SR_OK ||
++			sr_scpi_get_double(sdi->conn, "WAV:STAR?", &actual_start) != SR_OK ||
++			sr_scpi_get_double(sdi->conn, "WAV:POIN?", &actual_points) != SR_OK ||
++			!e11_d0_diag_geometry(actual_start, actual_points, digital_points) ||
++			e11_read_digital_preamble(sdi, (unsigned int)analog_points, packed_bytes) != SR_OK ||
++			e11_read_record(sdi, packed, packed_bytes, "BYTE") != SR_OK)
++		goto done;
++	for (i = 0; i < analog_points; i++) {
++		unpacked[i] = (packed[i / 8] >> (i % 8)) & 1;
++		if (i && unpacked[i] != unpacked[i - 1])
++			transitions++;
++	}
++	sr_dbg("E11 HD11 mixed D0 read complete (%" PRIu64 " samples, %u transitions).",
++		analog_points, transitions);
++	/* Probe02 specifically requires a toggling calibration signal. */
++	if (!transitions) {
++		sr_err("E11 HD11 Probe02 D0 has no transitions; refusing mixed test frame.");
++		goto done;
++	}
++	/* Data is fully staged, so a failed read cannot leave a partial frame. */
++	packet.type = SR_DF_FRAME_BEGIN;
++	packet.payload = NULL;
++	sr_session_send(sdi, &packet);
++	for (c = 0; c < devc->e11_channel_count; c++) {
++		ch = devc->e11_channels[c];
++		sr_analog_init(&analog, &encoding, &meaning, &spec, 6);
++		meaning.channels = g_slist_append(NULL, ch);
++		meaning.mq = SR_MQ_VOLTAGE;
++		meaning.unit = SR_UNIT_VOLT;
++		meaning.mqflags = 0;
++		analog.num_samples = analog_points;
++		analog.data = analog_samples[c];
++		packet.type = SR_DF_ANALOG;
++		packet.payload = &analog;
++		sr_session_send(sdi, &packet);
++		g_slist_free(meaning.channels);
++	}
++	logic.length = (gsize)analog_points;
++	logic.unitsize = 1;
++	logic.data = unpacked;
++	packet.type = SR_DF_LOGIC;
++	packet.payload = &logic;
++	sr_session_send(sdi, &packet);
++	packet.type = SR_DF_FRAME_END;
++	packet.payload = NULL;
++	sr_session_send(sdi, &packet);
++	sr_dbg("E11 HD11 Probe02 mixed frame published (%u analog channels + D0).",
++		devc->e11_channel_count);
++	ret = SR_OK;
++done:
++	g_free(page);
++	g_free(packed);
++	g_free(unpacked);
++	for (c = 0; c < MAX_ANALOG_CHANNELS; c++)
++		g_free(analog_samples[c]);
++	return ret;
++}
++
+ SR_PRIV int siglent_e11_stop(struct sr_dev_inst *sdi)
+ {
+ 	struct dev_context *devc = sdi->priv;
+@@ -1961,18 +2100,9 @@
+ 	if (!devc->e11_seen_busy)
+ 		sr_dbg("E11 SINGLE fresh acquisition confirmed without busy state (INR=0x%04x).", inr);
+ 	devc->e11_pending = FALSE;
+-	/* HD11 probe: observe both acquisition clocks and record lengths from
+-	 * one SINGLE event, without publishing an unaligned mixed frame. */
+ 	if (devc->e11_digital && devc->e11_channel_count) {
+-		double analog_rate, analog_points, digital_rate, digital_points;
+-		if (sr_scpi_get_double(sdi->conn, "ACQ:SRAT?", &analog_rate) != SR_OK ||
+-				sr_scpi_get_double(sdi->conn, "ACQ:POIN?", &analog_points) != SR_OK ||
+-				sr_scpi_get_double(sdi->conn, "DIG:SRAT?", &digital_rate) != SR_OK ||
+-				sr_scpi_get_double(sdi->conn, "DIG:POIN?", &digital_points) != SR_OK)
++		if (e11_read_mixed(sdi) != SR_OK)
+ 			goto fail;
+-		sr_dbg("E11 HD11 mixed probe: analog rate=%.12g Hz, points=%.12g; digital rate=%.12g Hz, points=%.12g.",
+-			analog_rate, analog_points, digital_rate, digital_points);
+-		sr_dbg("E11 HD11 mixed probe completed; waveform deliberately not requested or published.");
+ 		siglent_e11_stop(sdi);
+ 		return TRUE;
+ 	}
+@@ -2150,17 +2280,17 @@
+ 			goto invalid;
+ 		devc->e11_channels[count++] = candidate;
+ 	}
+-	/* HD11 probe also accepts CH1..CH4 + D0; it never publishes mixed data. */
++	/* HD11 Probe02 accepts matching-record mixed CH1..CH4 + D0. */
+ 	if (!digital && !count)
+ 		goto invalid;
+ 	if (digital && count) {
+ 		if (sr_scpi_get_bool(sdi->conn, "DIG?", &enabled) != SR_OK || !enabled ||
+ 				sr_scpi_get_bool(sdi->conn, "DIG:D0?", &enabled) != SR_OK || !enabled) {
+-			sr_err("E11 HD11 mixed probe requires DIG ON and DIG:D0 ON.");
++			sr_err("E11 HD11 mixed capture requires DIG ON and DIG:D0 ON.");
+ 			return SR_ERR_ARG;
+ 		}
+ 		e11_d0_trigger_diagnostics(sdi);
+-		sr_dbg("E11 HD11 mixed probe: %u analog channels + D0 selected.", count);
++		sr_dbg("E11 HD11 mixed capture: %u analog channels + D0 selected.", count);
+ 	}
+ 	if (digital && !count) {
+ 		/* No unvalidated DIG ON/OFF commands in the first digital patch. */
+@@ -2214,6 +2344,6 @@
+ 	std_session_send_df_header(sdi);
+ 	return SR_OK;
+ invalid:
+-	sr_err("E11 HD11 supports D0 alone, one to four analog channels, or a mixed geometry probe with D0.");
++	sr_err("E11 HD11 supports D0 alone, one to four analog channels, or a mixed acquisition with D0.");
+ 	return SR_ERR_ARG;
+ }

@@ -1,0 +1,39 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1935,8 +1935,9 @@
+ 					(code / 7680.0f) - devc->vert_offset[ch->index];
+ 			}
+ 		}
+-		sr_dbg("E11 HD11 mixed analog C%d read complete (%" PRIu64 " samples).",
+-			ch->index + 1, analog_points);
++		sr_dbg("E11 HD11 mixed analog C%d read complete (%" PRIu64
++			" samples, channel %u/%u).", ch->index + 1, analog_points,
++			c + 1, devc->e11_channel_count);
+ 	}
+ 	packed_bytes = (unsigned int)((analog_points + 7) / 8);
+ 	packed = g_try_malloc(packed_bytes);
+@@ -1962,11 +1963,10 @@
+ 	}
+ 	sr_dbg("E11 HD11 mixed D0 read complete (%" PRIu64 " samples, %u transitions).",
+ 		analog_points, transitions);
+-	/* Probe02 specifically requires a toggling calibration signal. */
+-	if (!transitions) {
+-		sr_err("E11 HD11 Probe02 D0 has no transitions; refusing mixed test frame.");
+-		goto done;
+-	}
++	/* A stable logic level is valid acquisition data too. Probe02 required
++	 * transitions solely as a diagnostic constraint for the bench test. */
++	if (!transitions)
++		sr_dbg("E11 HD11 mixed D0 is constant; waveform remains valid.");
+ 	/* Data is fully staged, so a failed read cannot leave a partial frame. */
+ 	packet.type = SR_DF_FRAME_BEGIN;
+ 	packet.payload = NULL;
+@@ -1994,7 +1994,7 @@
+ 	packet.type = SR_DF_FRAME_END;
+ 	packet.payload = NULL;
+ 	sr_session_send(sdi, &packet);
+-	sr_dbg("E11 HD11 Probe02 mixed frame published (%u analog channels + D0).",
++	sr_dbg("E11 HD11 Probe03 mixed frame published (%u analog channels + D0).",
+ 		devc->e11_channel_count);
+ 	ret = SR_OK;
+ done:

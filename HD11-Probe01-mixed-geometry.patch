@@ -1,0 +1,55 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1961,6 +1961,21 @@
+ 	if (!devc->e11_seen_busy)
+ 		sr_dbg("E11 SINGLE fresh acquisition confirmed without busy state (INR=0x%04x).", inr);
+ 	devc->e11_pending = FALSE;
++	/* HD11 probe: observe both acquisition clocks and record lengths from
++	 * one SINGLE event, without publishing an unaligned mixed frame. */
++	if (devc->e11_digital && devc->e11_channel_count) {
++		double analog_rate, analog_points, digital_rate, digital_points;
++		if (sr_scpi_get_double(sdi->conn, "ACQ:SRAT?", &analog_rate) != SR_OK ||
++				sr_scpi_get_double(sdi->conn, "ACQ:POIN?", &analog_points) != SR_OK ||
++				sr_scpi_get_double(sdi->conn, "DIG:SRAT?", &digital_rate) != SR_OK ||
++				sr_scpi_get_double(sdi->conn, "DIG:POIN?", &digital_points) != SR_OK)
++			goto fail;
++		sr_dbg("E11 HD11 mixed probe: analog rate=%.12g Hz, points=%.12g; digital rate=%.12g Hz, points=%.12g.",
++			analog_rate, analog_points, digital_rate, digital_points);
++		sr_dbg("E11 HD11 mixed probe completed; waveform deliberately not requested or published.");
++		siglent_e11_stop(sdi);
++		return TRUE;
++	}
+ 	if (devc->e11_digital) {
+ 		if (e11_read_digital(sdi) != SR_OK)
+ 			goto fail;
+@@ -2135,10 +2150,19 @@
+ 			goto invalid;
+ 		devc->e11_channels[count++] = candidate;
+ 	}
+-	/* HD07 is digital-only D0 OR the existing analog-only path. */
+-	if ((digital && count) || (!digital && !count))
++	/* HD11 probe also accepts CH1..CH4 + D0; it never publishes mixed data. */
++	if (!digital && !count)
+ 		goto invalid;
+-	if (digital) {
++	if (digital && count) {
++		if (sr_scpi_get_bool(sdi->conn, "DIG?", &enabled) != SR_OK || !enabled ||
++				sr_scpi_get_bool(sdi->conn, "DIG:D0?", &enabled) != SR_OK || !enabled) {
++			sr_err("E11 HD11 mixed probe requires DIG ON and DIG:D0 ON.");
++			return SR_ERR_ARG;
++		}
++		e11_d0_trigger_diagnostics(sdi);
++		sr_dbg("E11 HD11 mixed probe: %u analog channels + D0 selected.", count);
++	}
++	if (digital && !count) {
+ 		/* No unvalidated DIG ON/OFF commands in the first digital patch. */
+ 		if (sr_scpi_get_bool(sdi->conn, "DIG?", &enabled) != SR_OK || !enabled ||
+ 				sr_scpi_get_bool(sdi->conn, "DIG:D0?", &enabled) != SR_OK || !enabled) {
+@@ -2190,6 +2214,6 @@
+ 	std_session_send_df_header(sdi);
+ 	return SR_OK;
+ invalid:
+-	sr_err("E11 HD07 requires D0 alone or one to four analog channels; mixed mode is unsupported.");
++	sr_err("E11 HD11 supports D0 alone, one to four analog channels, or a mixed geometry probe with D0.");
+ 	return SR_ERR_ARG;
+ }

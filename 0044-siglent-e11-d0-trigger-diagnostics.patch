@@ -1,0 +1,88 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1880,12 +1880,25 @@
+ 		devc->e11_arm_time = g_get_monotonic_time();
+ 		if (sr_scpi_send(sdi->conn, "TRIG_MODE SINGLE") != SR_OK)
+ 			goto fail;
++		if (devc->e11_digital)
++			sr_dbg("E11 D0 trigger diag: sent TRIG_MODE SINGLE, prior INR=0x%04x.", inr);
+ 		return TRUE;
+ 	}
+ 	ret = sr_scpi_get_string(sdi->conn, "TRIG:STAT?", &state);
+ 	if (ret != SR_OK || !state)
+ 		goto fail;
+ 	g_strstrip(state);
++	if (devc->e11_digital) {
++		gint64 now = g_get_monotonic_time();
++		if (g_ascii_strcasecmp(state, devc->e11_last_trigger_state) ||
++				now - devc->e11_last_trigger_log >= 5 * G_USEC_PER_SEC) {
++			sr_dbg("E11 D0 trigger diag: TRIG:STAT?=%s, elapsed=%.2fs.",
++				state, (now - devc->e11_arm_time) / 1000000.0);
++			g_strlcpy(devc->e11_last_trigger_state, state,
++				sizeof(devc->e11_last_trigger_state));
++			devc->e11_last_trigger_log = now;
++		}
++	}
+ 	if (!g_ascii_strcasecmp(state, "Arm") ||
+ 			!g_ascii_strcasecmp(state, "Ready") ||
+ 			!g_ascii_strcasecmp(state, "Trig'd")) {
+@@ -1985,6 +1998,30 @@
+ 	return TRUE;
+ }
+ 
++/* HD08: observe the trigger configuration without changing it. */
++static void e11_d0_trigger_diagnostics(const struct sr_dev_inst *sdi)
++{
++	char *type = NULL, *source = NULL;
++
++	if (sr_scpi_get_string(sdi->conn, "TRIG:TYPE?", &type) != SR_OK || !type) {
++		sr_warn("E11 D0 trigger diag: TRIG:TYPE? failed.");
++		goto done;
++	}
++	g_strstrip(type);
++	sr_dbg("E11 D0 trigger diag: TRIG:TYPE?=%s.", type);
++	if (g_ascii_strcasecmp(type, "EDGE"))
++		goto done;
++	if (sr_scpi_get_string(sdi->conn, "TRIG:EDGE:SOUR?", &source) != SR_OK || !source) {
++		sr_warn("E11 D0 trigger diag: TRIG:EDGE:SOUR? failed.");
++		goto done;
++	}
++	g_strstrip(source);
++	sr_dbg("E11 D0 trigger diag: TRIG:EDGE:SOUR?=%s (not changed).", source);
++done:
++	g_free(type);
++	g_free(source);
++}
++
+ /* Keep the scope's trigger settings unless its EDGE source is disabled. */
+ static int e11_validate_trigger_source(const struct sr_dev_inst *sdi,
+ 		const struct sr_channel *first)
+@@ -2076,6 +2113,7 @@
+ 		/* Leave analog display and trigger source untouched for digital-only. */
+ 		if (e11_read_digital_rate(sdi) != SR_OK)
+ 			return SR_ERR;
++		e11_d0_trigger_diagnostics(sdi);
+ 	} else {
+ 		/* Enable requested channels first so switching channels never turns all off. */
+ 		for (pass = 0; pass < 2; pass++) {
+@@ -2111,6 +2149,8 @@
+ 	devc->e11_pending = FALSE;
+ 	devc->e11_seen_busy = FALSE;
+ 	devc->e11_arm_time = 0;
++	devc->e11_last_trigger_state[0] = '\0';
++	devc->e11_last_trigger_log = 0;
+ 	devc->e11_active = TRUE;
+ 	std_session_send_df_header(sdi);
+ 	return SR_OK;
+--- a/src/hardware/siglent-sds/protocol.h
++++ b/src/hardware/siglent-sds/protocol.h
+@@ -159,6 +159,9 @@
+ 	gboolean e11_pending;
+ 	gboolean e11_seen_busy;
+ 	gint64 e11_arm_time;
++	/* HD08 trigger diagnostic: report state transitions and every five seconds. */
++	char e11_last_trigger_state[16];
++	gint64 e11_last_trigger_log;
+ 	struct sr_channel *e11_channels[MAX_ANALOG_CHANNELS];
+ 	unsigned int e11_channel_count;
+ 	/* HD07: opt-in, single-channel digital capture (D0). */

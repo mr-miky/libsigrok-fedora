@@ -1,6 +1,6 @@
 Name:           libsigrok
 Version:        0.5.2
-Release:        17.15.expHD06%{?dist}
+Release:        17.15.expHD11RC01%{?dist}
 Summary:        Basic hardware access drivers for logic analyzers
 # Combined GPLv3+ and GPLv2+ and BSD
 # Automatically converted from old format: GPLv3+ - review is highly recommended.
@@ -45,6 +45,16 @@ Patch0036: 0036-siglent-e11-multichannel-acquisition.patch
 Patch0037: 0037-siglent-e11-paged-waveform-acquisition.patch
 Patch0038: 0038-siglent-e11-word-acquisition.patch
 Patch0039: 0039-siglent-e11-trigger-source.patch
+Patch0040: 0040-siglent-e11-d0-digital-acquisition.patch
+Patch0041: 0041-siglent-e11-inr-acquisition-consolidated.patch
+Patch0042: 0042-siglent-e11-d0-diagnostics.patch
+Patch0043: 0043-siglent-e11-d0-10m-samples.patch
+Patch0044: 0044-siglent-e11-d0-trigger-diagnostics.patch
+Patch0046: HD10-Fix01-siglent-e11-framing-diagnostics.patch
+Patch0047: HD11-Probe01-mixed-geometry.patch
+Patch0048: HD11-Probe02-mixed-acquisition.patch
+Patch0049: HD11-Probe03-multichannel-validation.patch
+Patch0050: HD11-RC01-mixed-cleanup.patch
 
 BuildRequires:  gcc-c++
 BuildRequires:  glib2-devel
