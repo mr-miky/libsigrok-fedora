@@ -1,0 +1,71 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1729,7 +1729,7 @@
+ }
+ 
+ static int e11_read_digital_preamble(const struct sr_dev_inst *sdi,
+-		unsigned int points, unsigned int packed)
++		unsigned int points, unsigned int packed, const char *source)
+ {
+ 	struct sr_scpi_dev_inst *scpi = sdi->conn;
+ 	char prefix[2], digits[9], tail;
+@@ -1760,14 +1760,39 @@
+ 		return SR_ERR_DATA;
+ 	actual_packed = e11_le32(desc + 0x3c);
+ 	actual_points = e11_le32(desc + 0x74);
++	/* Probe03: log instrument-reported temporal geometry. No shifting or
++	 * resampling decisions are based on these fields in this probe. */
++	{
++		float interval;
++		double horiz_offset;
++		uint32_t count;
++
++		memcpy(&interval, desc + 0xb0, sizeof(interval));
++		memcpy(&horiz_offset, desc + 0xb4, sizeof(horiz_offset));
++		count = e11_le32(desc + 0x74);
++		sr_warn("E11 Probe03 WAVEDESC %s: interval=%.12g s, horiz_offset=%.12g s, count=%u, payload=%u bytes.",
++			source, (double)interval, horiz_offset, count, actual_packed);
++	}
+ 	sr_dbg("E11 digital preamble: %u samples, %u payload bytes.",
+ 		actual_points, actual_packed);
+-	if (actual_points != points || actual_packed != packed) {
++	if (points && (actual_points != points || actual_packed != packed)) {
+ 		sr_err("E11 digital preamble geometry mismatch: expected %u samples/%u bytes, got %u/%u.",
+ 			points, packed, actual_points, actual_packed);
+ 		return SR_ERR_DATA;
+ 	}
+ 	return SR_OK;
++}
++
++/* Probe03: WAV:PRE? is read on a selected analog source as well, allowing
++ * comparison of native WAVEDESC temporal fields with Dn from the same SINGLE.
++ * Analog descriptors are diagnostic only: record geometry remains governed
++ * by ACQ:POIN?, WAV:MAXP? and the validated WORD transfer. */
++static int e11_probe03_analog_preamble(const struct sr_dev_inst *sdi,
++		unsigned int ch_index)
++{
++	char source[8];
++	g_snprintf(source, sizeof(source), "C%u", ch_index + 1);
++	return e11_read_digital_preamble(sdi, 0, 0, source);
+ }
+ 
+ /* Preserve the original SCPI sequence and short-circuit evaluation while
+@@ -1826,7 +1851,7 @@
+ 				sr_scpi_get_double(sdi->conn, "WAV:STAR?", &actual_start) != SR_OK ||
+ 				sr_scpi_get_double(sdi->conn, "WAV:POIN?", &actual_points) != SR_OK ||
+ 				!e11_d0_diag_geometry(actual_start, actual_points, samples) ||
+-				e11_read_digital_preamble(sdi, samples, packed_bytes) != SR_OK ||
++				e11_read_digital_preamble(sdi, samples, packed_bytes, source) != SR_OK ||
+ 				e11_read_record(sdi, packed, packed_bytes, "BYTE") != SR_OK) {
+ 			sr_err("E11 HD12: waveform read failed for D%u; no frame published.", ch);
+ 			goto done;
+@@ -1980,7 +2005,8 @@
+ 			goto done;
+ 	for (c = 0; c < devc->e11_channel_count; c++) {
+ 		ch = devc->e11_channels[c];
+-		if (e11_prepare_record(sdi, ch) != SR_OK)
++		if (e11_prepare_record(sdi, ch) != SR_OK ||
++				e11_probe03_analog_preamble(sdi, ch->index) != SR_OK)
+ 			goto done;
+ 		for (offset = 0; offset < analog_points; offset += count) {
+ 			count = (unsigned int)MIN((uint64_t)page_samples, analog_points - offset);

@@ -1,0 +1,53 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -2398,21 +2398,43 @@
+ 			goto invalid;
+ 		devc->e11_channels[count++] = candidate;
+ 	}
+-	/* Validate each enabled logic input without changing the scope's LA state. */
++	/* PulseView channels are opt-in. Enable only the requested physical
++	 * inputs, checking every write with the known-good E11 queries.
++	 * Deliberately leave unselected inputs untouched at this stage: this
++	 * avoids altering an existing trigger source or scope configuration.
++	 */
+ 	if (!digital && !count)
+ 		goto invalid;
+ 	if (digital) {
+-		if (sr_scpi_get_bool(sdi->conn, "DIG?", &enabled) != SR_OK || !enabled) {
+-			sr_err("E11 HD12: scope DIG must be ON.");
+-			return SR_ERR_ARG;
++		if (sr_scpi_get_bool(sdi->conn, "DIG?", &enabled) != SR_OK) {
++			sr_err("E11 HD12: could not read DIG state.");
++			return SR_ERR;
++		}
++		if (!enabled) {
++			if (sr_scpi_send(sdi->conn, "DIG ON") != SR_OK ||
++					sr_scpi_get_bool(sdi->conn, "DIG?", &enabled) != SR_OK ||
++					!enabled) {
++				sr_err("E11 HD12: could not enable DIG.");
++				return SR_ERR;
++			}
++			sr_dbg("E11 HD12: enabled DIG for PulseView selection.");
+ 		}
+ 		for (bit = 0; bit < MAX_DIGITAL_CHANNELS; bit++) {
+ 			if (!(digital_mask & (1U << bit)))
+ 				continue;
+ 			g_snprintf(cmd, sizeof(cmd), "DIG:D%u?", bit);
+-			if (sr_scpi_get_bool(sdi->conn, cmd, &enabled) != SR_OK || !enabled) {
+-				sr_err("E11 HD12: D%u must be enabled on the instrument.", bit);
+-				return SR_ERR_ARG;
++			if (sr_scpi_get_bool(sdi->conn, cmd, &enabled) != SR_OK) {
++				sr_err("E11 HD12: could not read D%u state.", bit);
++				return SR_ERR;
++			}
++			if (!enabled) {
++				if (sr_scpi_send(sdi->conn, "DIG:D%u ON", bit) != SR_OK ||
++						sr_scpi_get_bool(sdi->conn, cmd, &enabled) != SR_OK ||
++						!enabled) {
++					sr_err("E11 HD12: could not enable D%u.", bit);
++					return SR_ERR;
++				}
++				sr_dbg("E11 HD12: enabled D%u for PulseView selection.", bit);
+ 			}
+ 		}
+ 		sr_dbg("E11 HD12: %u analog channels, digital mask=0x%04x.",

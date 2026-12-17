@@ -1,6 +1,6 @@
 Name:           libsigrok
 Version:        0.5.2
-Release:        17.15.expHD11RC01%{?dist}
+Release:        17.15.expHD12Probe14Fix1%{?dist}
 Summary:        Basic hardware access drivers for logic analyzers
 # Combined GPLv3+ and GPLv2+ and BSD
 # Automatically converted from old format: GPLv3+ - review is highly recommended.
@@ -55,6 +55,20 @@ Patch0047: HD11-Probe01-mixed-geometry.patch
 Patch0048: HD11-Probe02-mixed-acquisition.patch
 Patch0049: HD11-Probe03-multichannel-validation.patch
 Patch0050: HD11-RC01-mixed-cleanup.patch
+Patch0051: HD12-Probe01-e11-16-digital.patch
+Patch0052: HD12-Probe02-mixed-integer-timebase.patch
+Patch0053: HD12-Probe03-wavedesc-timing-diagnostics.patch
+Patch0054: HD12-Probe04-wavedesc-index-diagnostics.patch
+Patch0055: HD12-Probe05-full-wavedesc-diagnostics.patch
+Patch0056: HD12-Probe06-pulseview-digital-enable.patch
+Patch0057: HD12-Probe07-e11-timebase-trigger-source.patch
+Patch0058: HD12-Probe08-pulseview-samplerate-digital-selection.patch
+Patch0059: HD12-Probe09-e11-samplerate-capability.patch
+Patch0060: HD12-Probe10-e11-samplerate-get.patch
+Patch0061: HD12-Probe11-e11-tdiv-readback-diagnostics.patch
+Patch0062: HD12-Probe12-e11-tdiv-ascii-scpi.patch
+Patch0063: HD12-Probe13-e11-analog-vdiv-set.patch
+Patch0064: HD12-Probe14-e11-vdiv-probe-attenuation-limits.patch
 
 BuildRequires:  gcc-c++
 BuildRequires:  glib2-devel

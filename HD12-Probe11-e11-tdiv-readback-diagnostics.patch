@@ -1,0 +1,46 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -637,7 +637,9 @@
+ 
+ 	if (devc->model->series->protocol == E11) {
+ 		if (key == SR_CONF_TIMEBASE) {
+-			float actual;
++			float actual = NAN;
++			double requested, delta, tolerance;
++			int read_ret = SR_ERR;
+ 			uint64_t numerator, denominator;
+ 			char *value;
+ 			if (cg)
+@@ -647,16 +649,25 @@
+ 				return SR_ERR_ARG;
+ 			numerator = devc->timebases[idx][0];
+ 			denominator = devc->timebases[idx][1];
++			requested = (double)numerator / denominator;
++			tolerance = 0.01 * requested;
+ 			/* TDIV and TDIV? are already used by the E11 read path. */
+-			value = g_strdup_printf("%.12g", (double)numerator / denominator);
++			value = g_strdup_printf("%.12g", requested);
+ 			ret = sr_scpi_send(sdi->conn, "TDIV %s", value);
+ 			g_free(value);
+-			if (ret != SR_OK ||
+-					sr_scpi_get_float(sdi->conn, "TDIV?", &actual) != SR_OK ||
+-					!isfinite(actual) ||
+-					fabs((double)actual - (double)numerator / denominator) >
+-						0.01 * ((double)numerator / denominator)) {
+-				sr_err("E11 TDIV write/readback mismatch.");
++			/* Preserve the original short circuit: no query after a failed send. */
++			if (ret == SR_OK)
++				read_ret = sr_scpi_get_float(sdi->conn, "TDIV?", &actual);
++			delta = fabs((double)actual - requested);
++			sr_dbg("E11 TDIV diag: requested=%.12g readback=%.12g "
++					"difference=%.12g tolerance=%.12g send_ret=%d read_ret=%d.",
++					requested, (double)actual, delta, tolerance, ret, read_ret);
++			if (ret != SR_OK || read_ret != SR_OK ||
++					!isfinite(actual) || delta > tolerance) {
++				sr_err("E11 TDIV write/readback mismatch: requested=%.12g "
++						"readback=%.12g difference=%.12g tolerance=%.12g "
++						"send_ret=%d read_ret=%d.",
++						requested, (double)actual, delta, tolerance, ret, read_ret);
+ 				return SR_ERR_DATA;
+ 			}
+ 			devc->timebase = actual;

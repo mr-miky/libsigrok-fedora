@@ -1,0 +1,31 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1772,6 +1772,28 @@
+ 		count = e11_le32(desc + 0x74);
+ 		sr_warn("E11 Probe03 WAVEDESC %s: interval=%.12g s, horiz_offset=%.12g s, count=%u, payload=%u bytes.",
+ 			source, (double)interval, horiz_offset, count, actual_packed);
++		/* Probe04: inspect record-index fields without applying deskew. These
++		 * offsets follow the WAVEDESC layout. Keep the existing Probe03
++		 * timing diagnostics, and do not change transfer or frame geometry. */
++		sr_warn("E11 Probe04 WAVEDESC %s: screen_points=%u first_valid=%d last_valid=%d first_point=%d sparsing=%u segment=%u subarrays=%u sweeps=%u.",
++			source, e11_le32(desc + 0x78),
++			(int32_t)e11_le32(desc + 0x7c),
++			(int32_t)e11_le32(desc + 0x80),
++			(int32_t)e11_le32(desc + 0x84),
++			e11_le32(desc + 0x88), e11_le32(desc + 0x8c),
++			e11_le32(desc + 0x90), e11_le32(desc + 0x94));
++		/* Preserve raw bytes to audit the descriptor layout on the E11 HD
++		 * firmware independently of the field names above. */
++		sr_warn("E11 Probe04 WAVEDESC %s: raw_78_97=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x.",
++			source,
++			desc[0x78], desc[0x79], desc[0x7a], desc[0x7b],
++			desc[0x7c], desc[0x7d], desc[0x7e], desc[0x7f],
++			desc[0x80], desc[0x81], desc[0x82], desc[0x83],
++			desc[0x84], desc[0x85], desc[0x86], desc[0x87],
++			desc[0x88], desc[0x89], desc[0x8a], desc[0x8b],
++			desc[0x8c], desc[0x8d], desc[0x8e], desc[0x8f],
++			desc[0x90], desc[0x91], desc[0x92], desc[0x93],
++			desc[0x94], desc[0x95], desc[0x96], desc[0x97]);
+ 	}
+ 	sr_dbg("E11 digital preamble: %u samples, %u payload bytes.",
+ 		actual_points, actual_packed);

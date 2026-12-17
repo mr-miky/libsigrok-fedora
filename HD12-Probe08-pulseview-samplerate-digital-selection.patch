@@ -1,0 +1,108 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -486,7 +486,19 @@
+ 			*data = g_variant_new_string("History");
+ 		break;
+ 	case SR_CONF_SAMPLERATE:
+-		/* Do not issue SCPI queries during waveform transfers. */
++		/* E11 samplerate is instrument-controlled, not writable by clients.
++		 * Refresh when idle so PulseView never sees a stale zero cache.
++		 * Do not query SCPI during waveform transfers.
++		 */
++		if (devc->model->series->protocol == E11 && !devc->e11_active) {
++			double rate;
++			if (sr_scpi_get_double(sdi->conn, "ACQ:SRAT?", &rate) != SR_OK ||
++					!isfinite(rate) || rate < 1 || rate > 1e12)
++				return SR_ERR_DATA;
++			devc->samplerate = (uint64_t)(rate + 0.5);
++		}
++		if (!devc->samplerate)
++			return SR_ERR_DATA;
+ 		*data = g_variant_new_uint64(devc->samplerate);
+ 		break;
+ 	case SR_CONF_TRIGGER_SOURCE:
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -2398,10 +2398,10 @@
+ 			goto invalid;
+ 		devc->e11_channels[count++] = candidate;
+ 	}
+-	/* PulseView channels are opt-in. Enable only the requested physical
+-	 * inputs, checking every write with the known-good E11 queries.
+-	 * Deliberately leave unselected inputs untouched at this stage: this
+-	 * avoids altering an existing trigger source or scope configuration.
++	/* PulseView channels are opt-in. Apply their physical state using
++	 * readback. Keep the active EDGE trigger input enabled even when
++	 * deselected: it must not be changed implicitly by this operation.
++	 * Unselected digital inputs never enter the exported logic mask.
+ 	 */
+ 	if (!digital && !count)
+ 		goto invalid;
+@@ -2419,22 +2419,54 @@
+ 			}
+ 			sr_dbg("E11 HD12: enabled DIG for PulseView selection.");
+ 		}
+-		for (bit = 0; bit < MAX_DIGITAL_CHANNELS; bit++) {
+-			if (!(digital_mask & (1U << bit)))
+-				continue;
+-			g_snprintf(cmd, sizeof(cmd), "DIG:D%u?", bit);
+-			if (sr_scpi_get_bool(sdi->conn, cmd, &enabled) != SR_OK) {
+-				sr_err("E11 HD12: could not read D%u state.", bit);
++		/* Changing an input currently used by the trigger could break
++		 * SINGLE acquisition. Preserve that input's physical state.
++		 */
++		{
++			char *trigger_source = NULL;
++			int protected_bit = -1;
++			if (sr_scpi_get_string(sdi->conn, "TRIG:EDGE:SOUR?",
++					&trigger_source) != SR_OK || !trigger_source) {
++				g_free(trigger_source);
+ 				return SR_ERR;
+ 			}
+-			if (!enabled) {
+-				if (sr_scpi_send(sdi->conn, "DIG:D%u ON", bit) != SR_OK ||
+-						sr_scpi_get_bool(sdi->conn, cmd, &enabled) != SR_OK ||
+-						!enabled) {
+-					sr_err("E11 HD12: could not enable D%u.", bit);
+-					return SR_ERR;
++			{
++				const char *name = g_strstrip(trigger_source);
++				if (name[0] == 'D' && g_ascii_isdigit(name[1])) {
++					char *end;
++					unsigned long parsed = strtoul(name + 1, &end, 10);
++					if (!*end && parsed < MAX_DIGITAL_CHANNELS)
++						protected_bit = (int)parsed;
++				}
++			}
++			g_free(trigger_source);
++			/* Enable requested inputs before disabling unused ones. */
++			for (pass = 0; pass < 2; pass++) {
++				for (bit = 0; bit < MAX_DIGITAL_CHANNELS; bit++) {
++					gboolean requested = !!(digital_mask & (1U << bit));
++					if (requested != (pass == 0))
++						continue;
++					if (!requested && (int)bit == protected_bit) {
++						sr_dbg("E11 HD12: keeping trigger D%u physically enabled.", bit);
++						continue;
++					}
++					g_snprintf(cmd, sizeof(cmd), "DIG:D%u?", bit);
++					if (sr_scpi_get_bool(sdi->conn, cmd, &enabled) != SR_OK) {
++						sr_err("E11 HD12: could not read D%u state.", bit);
++						return SR_ERR;
++					}
++					if (enabled != requested) {
++						if (sr_scpi_send(sdi->conn, "DIG:D%u %s", bit,
++								requested ? "ON" : "OFF") != SR_OK ||
++								sr_scpi_get_bool(sdi->conn, cmd, &enabled) != SR_OK ||
++								enabled != requested) {
++							sr_err("E11 HD12: D%u state not confirmed.", bit);
++							return SR_ERR;
++						}
++						sr_dbg("E11 HD12: D%u physically %s.", bit,
++							requested ? "enabled" : "disabled");
++					}
+ 				}
+-				sr_dbg("E11 HD12: enabled D%u for PulseView selection.", bit);
+ 			}
+ 		}
+ 		sr_dbg("E11 HD12: %u analog channels, digital mask=0x%04x.",

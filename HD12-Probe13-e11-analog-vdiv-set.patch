@@ -1,0 +1,71 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -67,7 +67,7 @@
+ };
+ 
+ static const uint32_t e11_cgopts[] = {
+-	SR_CONF_VDIV | SR_CONF_GET | SR_CONF_LIST,
++	SR_CONF_VDIV | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+ 	SR_CONF_PROBE_FACTOR | SR_CONF_GET | SR_CONF_LIST,
+ };
+ 
+@@ -572,6 +572,17 @@
+ 		if (analog_channel < 0) {
+ 			sr_dbg("Negative analog channel: %d.", analog_channel);
+ 			return SR_ERR_NA;
++		}
++		/* A channel's V/div can change via front-panel controls. Query the
++		 * actual value while idle, retaining the cache during acquisition. */
++		if (devc->model->series->protocol == E11 && !devc->e11_active) {
++			char query[24];
++			float actual;
++			g_snprintf(query, sizeof(query), "C%d:VDIV?", analog_channel + 1);
++			if (sr_scpi_get_float(sdi->conn, query, &actual) != SR_OK ||
++					!isfinite(actual) || actual <= 0)
++				return SR_ERR_DATA;
++			devc->vdiv[analog_channel] = actual;
+ 		}
+ 		for (i = 0; i < ARRAY_SIZE(vdivs); i++) {
+ 			float vdiv = (float)vdivs[i][0] / vdivs[i][1];
+@@ -704,6 +715,41 @@
+ 			g_free(actual);
+ 			return ret;
+ 		}
++		if (key == SR_CONF_VDIV) {
++			float actual = NAN;
++			double requested, delta, tolerance;
++			char value[32], query[24];
++			int read_ret = SR_ERR;
++			if (!cg || cg == devc->digital_group)
++				return SR_ERR_CHANNEL_GROUP;
++			i = std_cg_idx(cg, devc->analog_groups,
++					devc->model->analog_channels);
++			if (i < 0)
++				return SR_ERR_ARG;
++			if ((idx = std_u64_tuple_idx(data, devc->vdivs,
++					devc->num_vdivs)) < 0)
++				return SR_ERR_ARG;
++			requested = (double)devc->vdivs[idx][0] / devc->vdivs[idx][1];
++			tolerance = 0.01 * requested;
++			g_ascii_formatd(value, sizeof(value), "%.12g", requested);
++			g_snprintf(query, sizeof(query), "C%d:VDIV?", i + 1);
++			sr_dbg("E11 VDIV CH%d SCPI command: C%d:VDIV %s", i + 1, i + 1, value);
++			ret = sr_scpi_send(sdi->conn, "C%d:VDIV %s", i + 1, value);
++			if (ret == SR_OK)
++				read_ret = sr_scpi_get_float(sdi->conn, query, &actual);
++			delta = fabs((double)actual - requested);
++			sr_dbg("E11 VDIV CH%d diag: requested=%.12g readback=%.12g "
++					"difference=%.12g tolerance=%.12g send_ret=%d read_ret=%d.",
++					i + 1, requested, (double)actual, delta, tolerance,
++					ret, read_ret);
++			if (ret != SR_OK || read_ret != SR_OK || !isfinite(actual) ||
++					actual <= 0 || delta > tolerance) {
++				sr_err("E11 VDIV CH%d write/readback mismatch.", i + 1);
++				return SR_ERR_DATA;
++			}
++			devc->vdiv[i] = actual;
++			return SR_OK;
++		}
+ 		if (key != SR_CONF_LIMIT_FRAMES)
+ 			return SR_ERR_NA;
+ 		if (g_variant_get_uint64(data) != 1)

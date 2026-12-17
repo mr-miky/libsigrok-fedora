@@ -1,0 +1,24 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -641,7 +641,7 @@
+ 			double requested, delta, tolerance;
+ 			int read_ret = SR_ERR;
+ 			uint64_t numerator, denominator;
+-			char *value;
++			char value[32];
+ 			if (cg)
+ 				return SR_ERR_ARG;
+ 			if ((idx = std_u64_tuple_idx(data, devc->timebases,
+@@ -652,9 +652,10 @@
+ 			requested = (double)numerator / denominator;
+ 			tolerance = 0.01 * requested;
+ 			/* TDIV and TDIV? are already used by the E11 read path. */
+-			value = g_strdup_printf("%.12g", requested);
++			/* SCPI requires a dot decimal separator regardless of LC_NUMERIC. */
++			g_ascii_formatd(value, sizeof(value), "%.12g", requested);
++			sr_dbg("E11 TDIV SCPI command: TDIV %s", value);
+ 			ret = sr_scpi_send(sdi->conn, "TDIV %s", value);
+-			g_free(value);
+ 			/* Preserve the original short circuit: no query after a failed send. */
+ 			if (ret == SR_OK)
+ 				read_ret = sr_scpi_get_float(sdi->conn, "TDIV?", &actual);

@@ -1,0 +1,19 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -54,12 +54,12 @@
+ 	SR_CONF_AVG_SAMPLES | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+ };
+ 
+-/* HD12 Probe09: E11 samplerate is instrument-controlled. PulseView
+- * should not expose a writable sampling-rate selector for this device;
+- * the actual acquisition rate is still sent via SR_DF_META.
+- * Readback remains implemented for internal/explicit config_get calls.
++/* HD12 Probe10: advertise instrument-controlled samplerate as readable.
++ * No SET/LIST: E11 sampling rate is determined by the oscilloscope.
++ * The existing config_get implementation reads ACQ:SRAT? while idle.
+  */
+ static const uint32_t e11_devopts[] = {
++	SR_CONF_SAMPLERATE | SR_CONF_GET,
+ 	SR_CONF_LIMIT_FRAMES | SR_CONF_GET | SR_CONF_SET,
+ 	SR_CONF_TIMEBASE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+ 	SR_CONF_TRIGGER_SOURCE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,

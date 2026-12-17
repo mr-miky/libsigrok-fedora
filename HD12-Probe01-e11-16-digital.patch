@@ -1,0 +1,398 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -219,8 +219,8 @@
+ #define SERIES(x) &supported_series[x]
+ /* series, model, min timebase, analog channels, digital */
+ static const struct siglent_sds_model supported_models[] = {
+-	/* HD07: expose only the experimentally validated digital channel D0. */
+-	{ SERIES(SDS1000XHD), "SDS1204X HD", { 1, 1000000000 }, 4, TRUE, 1 },
++	/* HD12 experimental: expose all 16 logic inputs, opt-in and disabled by default. */
++	{ SERIES(SDS1000XHD), "SDS1204X HD", { 1, 1000000000 }, 4, TRUE, 16 },
+ 	{ SERIES(SDS1000CML), "SDS1152CML", { 20, 1000000000 }, 2, FALSE, 0 },
+ 	{ SERIES(SDS1000CML), "SDS1102CML", { 10, 1000000000 }, 2, FALSE, 0 },
+ 	{ SERIES(SDS1000CML), "SDS1072CML", { 5, 1000000000 }, 2, FALSE, 0 },
+--- a/src/hardware/siglent-sds/protocol.h
++++ b/src/hardware/siglent-sds/protocol.h
+@@ -164,8 +164,9 @@
+ 	gint64 e11_last_trigger_log;
+ 	struct sr_channel *e11_channels[MAX_ANALOG_CHANNELS];
+ 	unsigned int e11_channel_count;
+-	/* HD07: opt-in, single-channel digital capture (D0). */
++	/* HD12: selected digital inputs. e11_digital is the first enabled one. */
+ 	struct sr_channel *e11_digital;
++	uint16_t e11_digital_mask;
+ };
+ 
+ SR_PRIV int siglent_sds_config_set(const struct sr_dev_inst *sdi,
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1763,7 +1763,7 @@
+ 	sr_dbg("E11 digital preamble: %u samples, %u payload bytes.",
+ 		actual_points, actual_packed);
+ 	if (actual_points != points || actual_packed != packed) {
+-		sr_err("E11 D0 diag: WAV:PRE? geometry mismatch: expected %u samples/%u bytes, got %u/%u.",
++		sr_err("E11 digital preamble geometry mismatch: expected %u samples/%u bytes, got %u/%u.",
+ 			points, packed, actual_points, actual_packed);
+ 		return SR_ERR_DATA;
+ 	}
+@@ -1781,79 +1781,108 @@
+ 
+ static gboolean e11_d0_diag_geometry(double start, double points, double expected)
+ {
+-	sr_dbg("E11 D0 diag: WAV:STAR?=%.12g WAV:POIN?=%.12g expected=%.12g.",
++	sr_dbg("E11 digital WAV:STAR?=%.12g WAV:POIN?=%.12g expected=%.12g.",
+ 		start, points, expected);
+ 	if (start != 0 || points != expected) {
+-		sr_err("E11 D0 diag: WAV geometry mismatch.");
++		sr_err("E11 digital WAV geometry mismatch.");
+ 		return FALSE;
+ 	}
+ 	return TRUE;
+ }
+ 
+-/* The first E11 digital milestone reads exactly one full D0 record.
+- * DIG:POIN? counts 1-bit samples; WAV:DATA? counts packed bytes.
+- * Deliberately do not use analog ACQ:POIN?/ACQ:SRAT? here. */
++/* HD12 experimental: WAV:SOUR Dn returns one packed bitstream per input.
++ * Read all selected inputs from the same completed SINGLE, then interleave
++ * their bits according to libsigrok channel indices. Never fill missing
++ * samples with artificial zeros after a failed transfer. */
++static int e11_read_logic_channels(const struct sr_dev_inst *sdi,
++		unsigned int samples, unsigned char **result, unsigned int *unitsize_out)
++{
++	struct dev_context *devc = sdi->priv;
++	unsigned char *packed = NULL, *logic = NULL;
++	unsigned int unitsize = (devc->e11_digital_mask & 0xff00) ? 2 : 1;
++	unsigned int packed_bytes = (samples + 7) / 8;
++	unsigned int ch, i, transitions, bits;
++	char source[8];
++	double actual_start, actual_points;
++	int ret = SR_ERR;
++
++	if (!devc->e11_digital_mask || !samples || samples > 10000000)
++		return SR_ERR_ARG;
++	packed = g_try_malloc(packed_bytes);
++	logic = g_try_malloc0_n(samples, unitsize);
++	if (!packed || !logic)
++		goto done;
++
++	for (ch = 0; ch < MAX_DIGITAL_CHANNELS; ch++) {
++		if (!(devc->e11_digital_mask & (1U << ch)))
++			continue;
++		g_snprintf(source, sizeof(source), "D%u", ch);
++		if (sr_scpi_send(sdi->conn, "WAV:SOUR %s", source) != SR_OK ||
++				e11_expect(sdi, "WAV:SOUR?", source) != SR_OK ||
++				sr_scpi_send(sdi->conn, "WAV:WIDT BYTE") != SR_OK ||
++				e11_expect(sdi, "WAV:WIDT?", "BYTE") != SR_OK ||
++				sr_scpi_send(sdi->conn, "WAV:STAR 0") != SR_OK ||
++				sr_scpi_send(sdi->conn, "WAV:POIN %u", samples) != SR_OK ||
++				sr_scpi_get_double(sdi->conn, "WAV:STAR?", &actual_start) != SR_OK ||
++				sr_scpi_get_double(sdi->conn, "WAV:POIN?", &actual_points) != SR_OK ||
++				!e11_d0_diag_geometry(actual_start, actual_points, samples) ||
++				e11_read_digital_preamble(sdi, samples, packed_bytes) != SR_OK ||
++				e11_read_record(sdi, packed, packed_bytes, "BYTE") != SR_OK) {
++			sr_err("E11 HD12: waveform read failed for D%u; no frame published.", ch);
++			goto done;
++		}
++		bits = 0;
++		transitions = 0;
++		for (i = 0; i < samples; i++) {
++			unsigned int value = (packed[i / 8] >> (i % 8)) & 1;
++			if (value) {
++				logic[i * unitsize + ch / 8] |= (1U << (ch % 8));
++				bits++;
++			}
++			if (i && value != ((packed[(i - 1) / 8] >> ((i - 1) % 8)) & 1))
++				transitions++;
++		}
++		sr_dbg("E11 HD12 D%u: %u samples, %u ones, %u transitions.",
++			ch, samples, bits, transitions);
++	}
++	*result = logic;
++	*unitsize_out = unitsize;
++	logic = NULL;
++	ret = SR_OK;
++done:
++	g_free(packed);
++	g_free(logic);
++	return ret;
++}
++
+ static int e11_read_digital(const struct sr_dev_inst *sdi)
+ {
+ 	struct dev_context *devc = sdi->priv;
+ 	struct sr_datafeed_packet packet;
+ 	struct sr_datafeed_logic logic;
+-	unsigned char *packed = NULL, *unpacked = NULL;
+-	unsigned int samples, packed_bytes, i;
++	unsigned char *samples_data = NULL;
++	unsigned int samples, unitsize;
+ 	uint64_t old_rate = devc->samplerate;
+-	double points, actual_start, actual_points;
++	double points;
+ 	int ret = SR_ERR;
+ 
+-	if (sr_scpi_get_double(sdi->conn, "DIG:POIN?", &points) != SR_OK) {
+-		sr_err("E11 D0 diag: DIG:POIN? query failed.");
+-		goto done;
+-	}
+-	sr_dbg("E11 D0 diag: DIG:POIN? = %.12g.", points);
+-	if (!isfinite(points) || points < 1 || points > 10000000 ||
+-			floor(points) != points) {
+-		sr_err("E11 D0 diag: invalid DIG:POIN? value %.12g.", points);
+-		goto done;
+-	}
+-	if (e11_read_digital_rate(sdi) != SR_OK)
++	if (sr_scpi_get_double(sdi->conn, "DIG:POIN?", &points) != SR_OK ||
++			!isfinite(points) || points < 1 || points > 10000000 ||
++			floor(points) != points || e11_read_digital_rate(sdi) != SR_OK)
+ 		goto done;
+ 	samples = (unsigned int)points;
+-	packed_bytes = (samples + 7) / 8;
+-	packed = g_try_malloc(packed_bytes);
+-	unpacked = g_try_malloc(samples);
+-	if (!packed || !unpacked) {
+-		sr_err("E11 D0 diag: allocation failed (%u samples, %u packed bytes).",
+-			samples, packed_bytes);
++	if (e11_read_logic_channels(sdi, samples, &samples_data, &unitsize) != SR_OK)
+ 		goto done;
+-	}
+-
+-	if (e11_d0_diag_step(sr_scpi_send(sdi->conn, "WAV:SOUR D0"), "WAV:SOUR D0") != SR_OK ||
+-			e11_d0_diag_step(e11_expect(sdi, "WAV:SOUR?", "D0"), "WAV:SOUR? D0") != SR_OK ||
+-			e11_d0_diag_step(sr_scpi_send(sdi->conn, "WAV:WIDT BYTE"), "WAV:WIDT BYTE") != SR_OK ||
+-			e11_d0_diag_step(e11_expect(sdi, "WAV:WIDT?", "BYTE"), "WAV:WIDT? BYTE") != SR_OK ||
+-			e11_d0_diag_step(sr_scpi_send(sdi->conn, "WAV:STAR 0"), "WAV:STAR 0") != SR_OK ||
+-			e11_d0_diag_step(sr_scpi_send(sdi->conn, "WAV:POIN %u", samples), "WAV:POIN set") != SR_OK ||
+-			e11_d0_diag_step(sr_scpi_get_double(sdi->conn, "WAV:STAR?", &actual_start), "WAV:STAR?") != SR_OK ||
+-			e11_d0_diag_step(sr_scpi_get_double(sdi->conn, "WAV:POIN?", &actual_points), "WAV:POIN?") != SR_OK ||
+-			!e11_d0_diag_geometry(actual_start, actual_points, points) ||
+-			e11_d0_diag_step(e11_read_digital_preamble(sdi, samples, packed_bytes), "WAV:PRE?") != SR_OK ||
+-			e11_d0_diag_step(e11_read_record(sdi, packed, packed_bytes, "BYTE"), "WAV:DATA?") != SR_OK)
+-		goto done;
+-
+-	/* Packed data is LSB-first: 8 consecutive samples in each byte. */
+-	for (i = 0; i < samples; i++)
+-		unpacked[i] = (packed[i / 8] >> (i % 8)) & 1;
+ 	devc->num_samples = samples;
+ 	if (devc->samplerate != old_rate)
+ 		sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
+ 			g_variant_new_uint64(devc->samplerate));
+-	sr_dbg("E11 D0: %u samples at %" PRIu64 " Hz, %u packed bytes.",
+-		samples, devc->samplerate, packed_bytes);
+ 	packet.type = SR_DF_FRAME_BEGIN;
+ 	packet.payload = NULL;
+ 	sr_session_send(sdi, &packet);
+-	logic.length = samples;
+-	logic.unitsize = 1;
+-	logic.data = unpacked;
++	logic.length = (gsize)samples * unitsize;
++	logic.unitsize = unitsize;
++	logic.data = samples_data;
+ 	packet.type = SR_DF_LOGIC;
+ 	packet.payload = &logic;
+ 	sr_session_send(sdi, &packet);
+@@ -1862,12 +1891,11 @@
+ 	sr_session_send(sdi, &packet);
+ 	ret = SR_OK;
+ done:
+-	g_free(packed);
+-	g_free(unpacked);
++	g_free(samples_data);
+ 	return ret;
+ }
+ 
+-/* Read CH1..CH4 and D0 from the same completed SINGLE.
++/* Read CH1..CH4 and the selected digital inputs from the same SINGLE.
+  * Publish nothing until every channel, descriptor and length has passed.
+  * Identical sample count/rate is required, but sub-sample alignment remains
+  * an instrument-level property to validate with a common test signal. */
+@@ -1882,10 +1910,10 @@
+ 	struct sr_datafeed_logic logic;
+ 	struct sr_channel *ch;
+ 	float *analog_samples[MAX_ANALOG_CHANNELS] = { NULL };
+-	unsigned char *page = NULL, *packed = NULL, *unpacked = NULL;
+-	unsigned int page_samples, count, packed_bytes, c, i, transitions = 0;
++	unsigned char *page = NULL, *unpacked = NULL;
++	unsigned int page_samples, count, logic_unitsize, c, i;
+ 	uint64_t analog_rate, offset, analog_points;
+-	double digital_points, actual_start, actual_points;
++	double digital_points;
+ 	int ret = SR_ERR;
+ 
+ 	if (e11_prepare_geometry(sdi, &page_samples) != SR_OK)
+@@ -1898,11 +1926,12 @@
+ 			e11_read_digital_rate(sdi) != SR_OK)
+ 		goto done;
+ 	sr_dbg("E11 mixed geometry: analog=%" PRIu64 " at %" PRIu64
+-		" Hz, D0=%.0f at %" PRIu64 " Hz.", analog_points, analog_rate,
++		" Hz, digital=%.0f at %" PRIu64 " Hz.", analog_points, analog_rate,
+ 		digital_points, devc->samplerate);
+ 	if (digital_points != (double)analog_points || devc->samplerate != analog_rate ||
+ 			analog_points > G_MAXUINT || analog_points > E11_STAGING_LIMIT ||
+-			analog_points * (sizeof(float) * devc->e11_channel_count + 1U) +
++			analog_points * (sizeof(float) * devc->e11_channel_count +
++			((devc->e11_digital_mask & 0xff00) ? 2U : 1U)) +
+ 			(uint64_t)page_samples * E11_WORD_BYTES +
+ 			((analog_points + 7) / 8) > E11_STAGING_LIMIT) {
+ 		sr_err("E11 mixed sample geometry differs or exceeds memory limit; no frame published.");
+@@ -1939,33 +1968,9 @@
+ 			" samples, channel %u/%u).", ch->index + 1, analog_points,
+ 			c + 1, devc->e11_channel_count);
+ 	}
+-	packed_bytes = (unsigned int)((analog_points + 7) / 8);
+-	packed = g_try_malloc(packed_bytes);
+-	unpacked = g_try_malloc((gsize)analog_points);
+-	if (!packed || !unpacked)
++	if (e11_read_logic_channels(sdi, (unsigned int)analog_points,
++			&unpacked, &logic_unitsize) != SR_OK)
+ 		goto done;
+-	if (sr_scpi_send(sdi->conn, "WAV:SOUR D0") != SR_OK ||
+-			e11_expect(sdi, "WAV:SOUR?", "D0") != SR_OK ||
+-			sr_scpi_send(sdi->conn, "WAV:WIDT BYTE") != SR_OK ||
+-			e11_expect(sdi, "WAV:WIDT?", "BYTE") != SR_OK ||
+-			sr_scpi_send(sdi->conn, "WAV:STAR 0") != SR_OK ||
+-			sr_scpi_send(sdi->conn, "WAV:POIN %u", (unsigned int)analog_points) != SR_OK ||
+-			sr_scpi_get_double(sdi->conn, "WAV:STAR?", &actual_start) != SR_OK ||
+-			sr_scpi_get_double(sdi->conn, "WAV:POIN?", &actual_points) != SR_OK ||
+-			!e11_d0_diag_geometry(actual_start, actual_points, digital_points) ||
+-			e11_read_digital_preamble(sdi, (unsigned int)analog_points, packed_bytes) != SR_OK ||
+-			e11_read_record(sdi, packed, packed_bytes, "BYTE") != SR_OK)
+-		goto done;
+-	for (i = 0; i < analog_points; i++) {
+-		unpacked[i] = (packed[i / 8] >> (i % 8)) & 1;
+-		if (i && unpacked[i] != unpacked[i - 1])
+-			transitions++;
+-	}
+-	sr_dbg("E11 mixed D0 read complete (%" PRIu64 " samples, %u transitions).",
+-		analog_points, transitions);
+-	/* A stable logic level is also valid digital acquisition data. */
+-	if (!transitions)
+-		sr_dbg("E11 mixed D0 is constant; waveform remains valid.");
+ 	/* Data is fully staged, so a failed read cannot leave a partial frame. */
+ 	packet.type = SR_DF_FRAME_BEGIN;
+ 	packet.payload = NULL;
+@@ -1984,8 +1989,8 @@
+ 		sr_session_send(sdi, &packet);
+ 		g_slist_free(meaning.channels);
+ 	}
+-	logic.length = (gsize)analog_points;
+-	logic.unitsize = 1;
++	logic.length = (gsize)analog_points * logic_unitsize;
++	logic.unitsize = logic_unitsize;
+ 	logic.data = unpacked;
+ 	packet.type = SR_DF_LOGIC;
+ 	packet.payload = &logic;
+@@ -1993,14 +1998,13 @@
+ 	packet.type = SR_DF_FRAME_END;
+ 	packet.payload = NULL;
+ 	sr_session_send(sdi, &packet);
+-	sr_dbg("E11 mixed frame published (%u analog channels + D0).",
+-		devc->e11_channel_count);
++	sr_dbg("E11 HD12 mixed frame published (%u analog channels, digital mask=0x%04x).",
++		devc->e11_channel_count, devc->e11_digital_mask);
+ 	ret = SR_OK;
+ done:
+ 	if (ret != SR_OK)
+ 		sr_err("E11 mixed acquisition failed; no mixed frame published.");
+ 	g_free(page);
+-	g_free(packed);
+ 	g_free(unpacked);
+ 	for (c = 0; c < MAX_ANALOG_CHANNELS; c++)
+ 		g_free(analog_samples[c]);
+@@ -2020,6 +2024,7 @@
+ 	}
+ 	devc->e11_channel_count = 0;
+ 	devc->e11_digital = NULL;
++	devc->e11_digital_mask = 0;
+ 	std_session_send_df_end(sdi);
+ 	sr_scpi_source_remove(sdi->session, sdi->conn);
+ 	return SR_OK;
+@@ -2262,7 +2267,8 @@
+ 	struct dev_context *devc = sdi->priv;
+ 	struct sr_channel *candidate, *digital = NULL;
+ 	GSList *l;
+-	unsigned int count = 0, pass;
++	unsigned int count = 0, pass, bit;
++	uint16_t digital_mask = 0;
+ 	gboolean enabled;
+ 	char cmd[32];
+ 
+@@ -2273,38 +2279,41 @@
+ 		if (!candidate->enabled)
+ 			continue;
+ 		if (candidate->type == SR_CHANNEL_LOGIC &&
+-				candidate->index == 0 && !digital) {
+-			digital = candidate;
++				candidate->index >= 0 &&
++				candidate->index < MAX_DIGITAL_CHANNELS) {
++			if (!digital)
++				digital = candidate;
++			digital_mask |= (uint16_t)(1U << candidate->index);
+ 			continue;
+ 		}
+ 		if (candidate->type != SR_CHANNEL_ANALOG || count >= MAX_ANALOG_CHANNELS)
+ 			goto invalid;
+ 		devc->e11_channels[count++] = candidate;
+ 	}
+-	/* Mixed CH1..CH4 + D0 requires matching record geometry. */
++	/* Validate each enabled logic input without changing the scope's LA state. */
+ 	if (!digital && !count)
+ 		goto invalid;
+-	if (digital && count) {
+-		if (sr_scpi_get_bool(sdi->conn, "DIG?", &enabled) != SR_OK || !enabled ||
+-				sr_scpi_get_bool(sdi->conn, "DIG:D0?", &enabled) != SR_OK || !enabled) {
+-			sr_err("E11 mixed capture requires DIG ON and DIG:D0 ON.");
++	if (digital) {
++		if (sr_scpi_get_bool(sdi->conn, "DIG?", &enabled) != SR_OK || !enabled) {
++			sr_err("E11 HD12: scope DIG must be ON.");
+ 			return SR_ERR_ARG;
+ 		}
++		for (bit = 0; bit < MAX_DIGITAL_CHANNELS; bit++) {
++			if (!(digital_mask & (1U << bit)))
++				continue;
++			g_snprintf(cmd, sizeof(cmd), "DIG:D%u?", bit);
++			if (sr_scpi_get_bool(sdi->conn, cmd, &enabled) != SR_OK || !enabled) {
++				sr_err("E11 HD12: D%u must be enabled on the instrument.", bit);
++				return SR_ERR_ARG;
++			}
++		}
++		sr_dbg("E11 HD12: %u analog channels, digital mask=0x%04x.",
++			count, digital_mask);
+ 		e11_d0_trigger_diagnostics(sdi);
+-		sr_dbg("E11 mixed capture: %u analog channels + D0 selected.", count);
+-	}
+-	if (digital && !count) {
+-		/* No unvalidated DIG ON/OFF commands in the first digital patch. */
+-		if (sr_scpi_get_bool(sdi->conn, "DIG?", &enabled) != SR_OK || !enabled ||
+-				sr_scpi_get_bool(sdi->conn, "DIG:D0?", &enabled) != SR_OK || !enabled) {
+-			sr_err("E11 D0 capture requires DIG ON and DIG:D0 ON on the scope.");
+-			return SR_ERR_ARG;
+-		}
+-		/* Leave analog display and trigger source untouched for digital-only. */
+-		if (e11_read_digital_rate(sdi) != SR_OK)
++		if (!count && e11_read_digital_rate(sdi) != SR_OK)
+ 			return SR_ERR;
+-		e11_d0_trigger_diagnostics(sdi);
+-	} else {
++	}
++	if (count) {
+ 		/* Enable requested channels first so switching channels never turns all off. */
+ 		for (pass = 0; pass < 2; pass++) {
+ 			for (l = sdi->channels; l; l = l->next) {
+@@ -2335,6 +2344,7 @@
+ 			e11_receive, (void *)sdi) != SR_OK)
+ 		return SR_ERR;
+ 	devc->e11_digital = digital;
++	devc->e11_digital_mask = digital_mask;
+ 	devc->e11_channel_count = count;
+ 	devc->e11_pending = FALSE;
+ 	devc->e11_seen_busy = FALSE;
+@@ -2345,6 +2355,6 @@
+ 	std_session_send_df_header(sdi);
+ 	return SR_OK;
+ invalid:
+-	sr_err("E11 supports D0 alone, one to four analog channels, or a mixed acquisition with D0.");
++	sr_err("E11 HD12 supports D0-D15 and up to four analog channels.");
+ 	return SR_ERR_ARG;
+ }

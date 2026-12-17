@@ -1,0 +1,24 @@
+--- a/src/hardware/siglent-sds/protocol.c
++++ b/src/hardware/siglent-sds/protocol.c
+@@ -1794,6 +1794,21 @@
+ 			desc[0x8c], desc[0x8d], desc[0x8e], desc[0x8f],
+ 			desc[0x90], desc[0x91], desc[0x92], desc[0x93],
+ 			desc[0x94], desc[0x95], desc[0x96], desc[0x97]);
++		/* Probe05: dump all 346 validated WAVEDESC bytes, 16 per row.
++		 * Diagnostics only: never alter record origins or payload data. */
++		for (i = 0; i < sizeof(desc); i += 16) {
++			char hexrow[16 * 3 + 1];
++			unsigned int j, n = sizeof(desc) - i;
++
++			if (n > 16)
++				n = 16;
++			for (j = 0; j < n; j++)
++				g_snprintf(hexrow + j * 3, sizeof(hexrow) - j * 3,
++						"%02x ", desc[i + j]);
++			hexrow[n * 3] = '\0';
++			sr_warn("E11 Probe05 WAVEDESC %s: offset=0x%03x bytes=%u hex=%s",
++				source, i, n, hexrow);
++		}
+ 	}
+ 	sr_dbg("E11 digital preamble: %u samples, %u payload bytes.",
+ 		actual_points, actual_packed);

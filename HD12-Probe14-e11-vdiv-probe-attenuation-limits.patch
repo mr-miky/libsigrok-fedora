@@ -1,0 +1,61 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -730,6 +730,24 @@
+ 					devc->num_vdivs)) < 0)
+ 				return SR_ERR_ARG;
+ 			requested = (double)devc->vdivs[idx][0] / devc->vdivs[idx][1];
++			/* The E11's 0.5 mV/div front-end minimum (1x probe)
++			 * becomes 5 mV/div with a 10x probe, etc. Query the
++			 * instrument rather than trusting a cached attenuation. */
++			{
++				float attenuation = NAN;
++				g_snprintf(query, sizeof(query), "C%d:ATTN?", i + 1);
++				if (sr_scpi_get_float(sdi->conn, query, &attenuation) != SR_OK ||
++						!isfinite(attenuation) || attenuation < 1)
++					return SR_ERR_DATA;
++				devc->attenuation[i] = attenuation;
++				sr_dbg("E11 VDIV CH%d constraint: probe=%.12gX min=%.12g V/div requested=%.12g V/div.",
++					i + 1, (double)attenuation, 0.0005 * attenuation, requested);
++				if (requested + requested * 1e-8 < 0.0005 * attenuation) {
++					sr_warn("E11 VDIV CH%d rejected: %.12g V/div below minimum %.12g V/div at %.12gX probe.",
++						i + 1, requested, 0.0005 * attenuation, (double)attenuation);
++					return SR_ERR_ARG;
++				}
++			}
+ 			tolerance = 0.01 * requested;
+ 			g_ascii_formatd(value, sizeof(value), "%.12g", requested);
+ 			g_snprintf(query, sizeof(query), "C%d:VDIV?", i + 1);
+@@ -967,6 +985,33 @@
+ 			return SR_ERR_ARG;
+ 		if (!cg)
+ 			return SR_ERR_CHANNEL_GROUP;
++		if (devc->model->series->protocol == E11) {
++			float attenuation = NAN;
++			char query[24];
++			size_t first = 0;
++			double min_scale;
++			int i;
++			i = std_cg_idx(cg, devc->analog_groups,
++					devc->model->analog_channels);
++			if (i < 0)
++				return SR_ERR_ARG;
++			g_snprintf(query, sizeof(query), "C%d:ATTN?", i + 1);
++			if (sr_scpi_get_float(sdi->conn, query, &attenuation) != SR_OK ||
++					!isfinite(attenuation) || attenuation < 1)
++				return SR_ERR_DATA;
++			devc->attenuation[i] = attenuation;
++			min_scale = 0.0005 * attenuation;
++			while (first < devc->num_vdivs &&
++					(double)devc->vdivs[first][0] / devc->vdivs[first][1] <
++					min_scale * (1.0 - 1e-8))
++				first++;
++			sr_dbg("E11 VDIV CH%d LIST: probe=%.12gX min=%.12g V/div values=%zu.",
++				i + 1, (double)attenuation, min_scale,
++				devc->num_vdivs - first);
++			*data = std_gvar_tuple_array(devc->vdivs + first,
++				devc->num_vdivs - first);
++			break;
++		}
+ 		*data = std_gvar_tuple_array(devc->vdivs, devc->num_vdivs);
+ 		break;
+ 	case SR_CONF_TIMEBASE:

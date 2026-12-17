@@ -1,0 +1,160 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -54,11 +54,12 @@
+ 	SR_CONF_AVG_SAMPLES | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+ };
+ 
+-/* HD01: stopped-record readout only; do not advertise unimplemented settings. */
++/* HD12 Probe07: expose only E11 controls with verified SCPI readback. */
+ static const uint32_t e11_devopts[] = {
+ 	SR_CONF_SAMPLERATE | SR_CONF_GET,
+ 	SR_CONF_LIMIT_FRAMES | SR_CONF_GET | SR_CONF_SET,
+-	SR_CONF_TIMEBASE | SR_CONF_GET | SR_CONF_LIST,
++	SR_CONF_TIMEBASE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
++	SR_CONF_TRIGGER_SOURCE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+ 	SR_CONF_NUM_HDIV | SR_CONF_GET,
+ };
+ 
+@@ -146,6 +147,23 @@
+ 	"D8", "D9", "D10", "D11", "D12", "D13", "D14", "D15",
+ };
+ 
++/* Only EDGE sources validated for the HD scope protocol. */
++static const char *e11_trigger_sources[] = {
++	"CH1", "CH2", "CH3", "CH4",
++	"D0", "D1", "D2", "D3", "D4", "D5", "D6", "D7",
++	"D8", "D9", "D10", "D11", "D12", "D13", "D14", "D15",
++};
++
++static const char *e11_trigger_scpi(const char *source)
++{
++	if (!strncmp(source, "CH", 2) && source[2] >= '1' &&
++			source[2] <= '4' && !source[3]) {
++		static const char *const analog[] = { "C1", "C2", "C3", "C4" };
++		return analog[source[2] - '1'];
++	}
++	return source;
++}
++
+ static const char *trigger_slopes[] = {
+ 	"r", "f",
+ };
+@@ -430,8 +448,8 @@
+ 
+ 	if (devc->model->series->protocol == E11 &&
+ 			key != SR_CONF_SAMPLERATE && key != SR_CONF_LIMIT_FRAMES &&
+-			key != SR_CONF_TIMEBASE && key != SR_CONF_NUM_HDIV &&
+-			key != SR_CONF_VDIV && key != SR_CONF_PROBE_FACTOR)
++			key != SR_CONF_TIMEBASE && key != SR_CONF_TRIGGER_SOURCE &&
++			key != SR_CONF_NUM_HDIV && key != SR_CONF_VDIV && key != SR_CONF_PROBE_FACTOR)
+ 		return SR_ERR_NA;
+ 
+ 	/* If a channel group is specified, it must be a valid one. */
+@@ -472,6 +490,24 @@
+ 		*data = g_variant_new_uint64(devc->samplerate);
+ 		break;
+ 	case SR_CONF_TRIGGER_SOURCE:
++		if (devc->model->series->protocol == E11) {
++			char *source = NULL;
++			const char *name;
++			if (sr_scpi_get_string(sdi->conn, "TRIG:EDGE:SOUR?", &source) != SR_OK ||
++					!source)
++				return SR_ERR;
++			name = g_strstrip(source);
++			if (name[0] == 'C' && name[1] >= '1' && name[1] <= '4' &&
++					!name[2]) {
++				char shown[] = "CH1";
++				shown[2] = name[1];
++				*data = g_variant_new_string(shown);
++			} else {
++				*data = g_variant_new_string(name);
++			}
++			g_free(source);
++			break;
++		}
+ 		if (!strcmp(devc->trigger_source, "ACL"))
+ 			tmp_str = "AC Line";
+ 		else if (!strcmp(devc->trigger_source, "CHAN1"))
+@@ -585,6 +621,62 @@
+ 	}
+ 
+ 	if (devc->model->series->protocol == E11) {
++		if (key == SR_CONF_TIMEBASE) {
++			float actual;
++			uint64_t numerator, denominator;
++			char *value;
++			if (cg)
++				return SR_ERR_ARG;
++			if ((idx = std_u64_tuple_idx(data, devc->timebases,
++					devc->num_timebases)) < 0)
++				return SR_ERR_ARG;
++			numerator = devc->timebases[idx][0];
++			denominator = devc->timebases[idx][1];
++			/* TDIV and TDIV? are already used by the E11 read path. */
++			value = g_strdup_printf("%.12g", (double)numerator / denominator);
++			ret = sr_scpi_send(sdi->conn, "TDIV %s", value);
++			g_free(value);
++			if (ret != SR_OK ||
++					sr_scpi_get_float(sdi->conn, "TDIV?", &actual) != SR_OK ||
++					!isfinite(actual) ||
++					fabs((double)actual - (double)numerator / denominator) >
++						0.01 * ((double)numerator / denominator)) {
++				sr_err("E11 TDIV write/readback mismatch.");
++				return SR_ERR_DATA;
++			}
++			devc->timebase = actual;
++			/* Refresh rate reported to PulseView after a timebase change. */
++			{
++				double rate;
++				if (sr_scpi_get_double(sdi->conn, "ACQ:SRAT?", &rate) != SR_OK ||
++						!isfinite(rate) || rate < 1 || rate > 1e12)
++					return SR_ERR_DATA;
++				devc->samplerate = (uint64_t)(rate + 0.5);
++			}
++			return SR_OK;
++		}
++		if (key == SR_CONF_TRIGGER_SOURCE) {
++			char *actual = NULL;
++			const char *requested, *scpi_source;
++			if (cg)
++				return SR_ERR_ARG;
++			if ((idx = std_str_idx(data,
++					ARRAY_AND_SIZE(e11_trigger_sources))) < 0)
++				return SR_ERR_ARG;
++			requested = e11_trigger_sources[idx];
++			scpi_source = e11_trigger_scpi(requested);
++			if (sr_scpi_send(sdi->conn, "TRIG:EDGE:SOUR %s", scpi_source) != SR_OK ||
++					sr_scpi_get_string(sdi->conn, "TRIG:EDGE:SOUR?", &actual) != SR_OK ||
++					!actual)
++				return SR_ERR;
++			ret = g_ascii_strcasecmp(g_strstrip(actual), scpi_source) ?
++				SR_ERR_DATA : SR_OK;
++			if (ret != SR_OK)
++				sr_err("E11 trigger source write/readback mismatch: %s vs %s.",
++					actual, scpi_source);
++			g_free(actual);
++			return ret;
++		}
+ 		if (key != SR_CONF_LIMIT_FRAMES)
+ 			return SR_ERR_NA;
+ 		if (g_variant_get_uint64(data) != 1)
+@@ -765,7 +857,7 @@
+ 			return SR_OK;
+ 		}
+ 		if (key != SR_CONF_SCAN_OPTIONS && key != SR_CONF_TIMEBASE &&
+-				key != SR_CONF_VDIV && key != SR_CONF_PROBE_FACTOR &&
++				key != SR_CONF_TRIGGER_SOURCE && key != SR_CONF_VDIV && key != SR_CONF_PROBE_FACTOR &&
+ 				key != SR_CONF_NUM_HDIV)
+ 			return SR_ERR_NA;
+ 	}
+@@ -816,6 +908,10 @@
+ 		if (!devc)
+ 			/* Can't know this until we have the exact model. */
+ 			return SR_ERR_ARG;
++		if (devc->model->series->protocol == E11) {
++			*data = g_variant_new_strv(ARRAY_AND_SIZE(e11_trigger_sources));
++			break;
++		}
+ 		*data = g_variant_new_strv(trigger_sources,
+ 			devc->model->has_digital ? ARRAY_SIZE(trigger_sources) : 5);
+ 		break;
