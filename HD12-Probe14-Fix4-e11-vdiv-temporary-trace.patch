@@ -1,0 +1,100 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -719,7 +719,9 @@
+ 			float actual = NAN;
+ 			double requested, delta, tolerance;
+ 			char value[32], query[24];
+-			int read_ret = SR_ERR;
++			int read_ret = SR_ERR, restore_ret = SR_OK;
++			gboolean trace_was_off = FALSE;
++			char *restored_state = NULL;
+ 			if (!cg || cg == devc->digital_group)
+ 				return SR_ERR_CHANNEL_GROUP;
+ 			i = std_cg_idx(cg, devc->analog_groups,
+@@ -729,8 +731,8 @@
+ 			if ((idx = std_u64_tuple_idx(data, devc->vdivs,
+ 					devc->num_vdivs)) < 0)
+ 				return SR_ERR_ARG;
+-			/* An E11 ignores VDIV writes to an OFF analog channel. Do not
+-			 * send a command that the scope will silently ignore. */
++			/* Remember the physical trace state. An E11 ignores VDIV
++			 * commands while its analog trace is OFF. */
+ 			{
+ 				char *trace_state = NULL;
+ 				g_snprintf(query, sizeof(query), "C%d:TRA?", i + 1);
+@@ -740,14 +742,9 @@
+ 					return SR_ERR_DATA;
+ 				}
+ 				g_strstrip(trace_state);
+-				if (!g_ascii_strcasecmp(trace_state, "OFF")) {
+-					/* Diagnostic workaround: avoid propagating a failed SET
+-					 * to PulseView. The hardware VDIV remains unchanged. */
+-					sr_warn("E11 VDIV CH%d skipped: channel OFF (diagnostic SR_OK, hardware unchanged).", i + 1);
+-					g_free(trace_state);
+-					return SR_OK;
+-				}
+-				if (g_ascii_strcasecmp(trace_state, "ON")) {
++				if (!g_ascii_strcasecmp(trace_state, "OFF"))
++					trace_was_off = TRUE;
++				else if (g_ascii_strcasecmp(trace_state, "ON")) {
+ 					sr_err("E11 VDIV CH%d unexpected trace state: %s.", i + 1, trace_state);
+ 					g_free(trace_state);
+ 					return SR_ERR_DATA;
+@@ -773,6 +770,14 @@
+ 					return SR_ERR_ARG;
+ 				}
+ 			}
++			/* Validate the requested value BEFORE touching an OFF trace. */
++			if (trace_was_off) {
++				ret = sr_scpi_send(sdi->conn, "C%d:TRA ON", i + 1);
++				if (ret != SR_OK)
++					return SR_ERR_DATA;
++				/* From here on, every path must attempt to restore OFF. */
++				sr_info("E11 VDIV CH%d temporary trace ON for VDIV SET.", i + 1);
++			}
+ 			tolerance = 0.01 * requested;
+ 			g_ascii_formatd(value, sizeof(value), "%.12g", requested);
+ 			g_snprintf(query, sizeof(query), "C%d:VDIV?", i + 1);
+@@ -785,10 +790,40 @@
+ 					"difference=%.12g tolerance=%.12g send_ret=%d read_ret=%d.",
+ 					i + 1, requested, (double)actual, delta, tolerance,
+ 					ret, read_ret);
++			/* Restore the original OFF state even if the VDIV command or
++			 * its readback failed. Do not mask a failed restoration. */
++			if (trace_was_off) {
++				restore_ret = sr_scpi_send(sdi->conn, "C%d:TRA OFF", i + 1);
++				if (restore_ret == SR_OK) {
++					g_snprintf(query, sizeof(query), "C%d:TRA?", i + 1);
++					restore_ret = sr_scpi_get_string(sdi->conn, query, &restored_state);
++					if (restore_ret != SR_OK || !restored_state ||
++							g_ascii_strcasecmp(g_strstrip(restored_state), "OFF"))
++						restore_ret = SR_ERR_DATA;
++				}
++				g_free(restored_state);
++				if (restore_ret != SR_OK)
++					sr_err("E11 VDIV CH%d failed to restore OFF after temporary ON.", i + 1);
++				else
++					sr_info("E11 VDIV CH%d physical trace restored OFF.", i + 1);
++			}
+ 			if (ret != SR_OK || read_ret != SR_OK || !isfinite(actual) ||
+-					actual <= 0 || delta > tolerance) {
+-				sr_err("E11 VDIV CH%d write/readback mismatch.", i + 1);
++					actual <= 0 || delta > tolerance || restore_ret != SR_OK) {
++				sr_err("E11 VDIV CH%d write/readback or trace restoration failed.", i + 1);
+ 				return SR_ERR_DATA;
++			}
++			/* Verify persistence after the physical channel has been turned
++			 * OFF again, instead of trusting an ON-only readback. */
++			if (trace_was_off) {
++				g_snprintf(query, sizeof(query), "C%d:VDIV?", i + 1);
++				read_ret = sr_scpi_get_float(sdi->conn, query, &actual);
++				if (read_ret != SR_OK || !isfinite(actual) || actual <= 0 ||
++						fabs((double)actual - requested) > tolerance) {
++					sr_err("E11 VDIV CH%d value did not persist after restoring OFF.", i + 1);
++					return SR_ERR_DATA;
++				}
++				sr_info("E11 VDIV CH%d OFF persistence verified: %.12g V/div.",
++						i + 1, (double)actual);
+ 			}
+ 			devc->vdiv[i] = actual;
+ 			return SR_OK;

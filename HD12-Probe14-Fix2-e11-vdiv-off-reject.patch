@@ -1,0 +1,32 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -729,6 +729,29 @@
+ 			if ((idx = std_u64_tuple_idx(data, devc->vdivs,
+ 					devc->num_vdivs)) < 0)
+ 				return SR_ERR_ARG;
++			/* An E11 ignores VDIV writes to an OFF analog channel. Do not
++			 * send a command that the scope will silently ignore. */
++			{
++				char *trace_state = NULL;
++				g_snprintf(query, sizeof(query), "C%d:TRA?", i + 1);
++				ret = sr_scpi_get_string(sdi->conn, query, &trace_state);
++				if (ret != SR_OK || !trace_state) {
++					g_free(trace_state);
++					return SR_ERR_DATA;
++				}
++				g_strstrip(trace_state);
++				if (!g_ascii_strcasecmp(trace_state, "OFF")) {
++					sr_info("E11 VDIV CH%d skipped: channel OFF (not applicable).", i + 1);
++					g_free(trace_state);
++					return SR_ERR_NA;
++				}
++				if (g_ascii_strcasecmp(trace_state, "ON")) {
++					sr_err("E11 VDIV CH%d unexpected trace state: %s.", i + 1, trace_state);
++					g_free(trace_state);
++					return SR_ERR_DATA;
++				}
++				g_free(trace_state);
++			}
+ 			requested = (double)devc->vdivs[idx][0] / devc->vdivs[idx][1];
+ 			/* The E11's 0.5 mV/div front-end minimum (1x probe)
+ 			 * becomes 5 mV/div with a 10x probe, etc. Query the

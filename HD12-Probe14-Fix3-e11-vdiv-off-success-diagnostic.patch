@@ -1,0 +1,16 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -741,9 +741,11 @@
+ 				}
+ 				g_strstrip(trace_state);
+ 				if (!g_ascii_strcasecmp(trace_state, "OFF")) {
+-					sr_info("E11 VDIV CH%d skipped: channel OFF (not applicable).", i + 1);
++					/* Diagnostic workaround: avoid propagating a failed SET
++					 * to PulseView. The hardware VDIV remains unchanged. */
++					sr_warn("E11 VDIV CH%d skipped: channel OFF (diagnostic SR_OK, hardware unchanged).", i + 1);
+ 					g_free(trace_state);
+-					return SR_ERR_NA;
++					return SR_OK;
+ 				}
+ 				if (g_ascii_strcasecmp(trace_state, "ON")) {
+ 					sr_err("E11 VDIV CH%d unexpected trace state: %s.", i + 1, trace_state);

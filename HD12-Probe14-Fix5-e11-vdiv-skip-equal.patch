@@ -1,0 +1,36 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -770,7 +770,24 @@
+ 					return SR_ERR_ARG;
+ 				}
+ 			}
+-			/* Validate the requested value BEFORE touching an OFF trace. */
++			/* Avoid a physical ON/OFF cycle (and any VDIV write) when the
++			 * scope already has the requested value, including while OFF.
++			 * Fail closed on a read error: never toggle a trace blindly. */
++			tolerance = 0.01 * requested;
++			g_snprintf(query, sizeof(query), "C%d:VDIV?", i + 1);
++			read_ret = sr_scpi_get_float(sdi->conn, query, &actual);
++			if (read_ret != SR_OK || !isfinite(actual) || actual <= 0) {
++				sr_err("E11 VDIV CH%d initial readback failed; trace untouched.", i + 1);
++				return SR_ERR_DATA;
++			}
++			if (fabs((double)actual - requested) <= tolerance) {
++				devc->vdiv[i] = actual;
++				sr_info("E11 VDIV CH%d already set to %.12g V/div; no write, no trace toggle.",
++					i + 1, (double)actual);
++				return SR_OK;
++			}
++			/* Different value: retain Fix4's validated ON -> VDIV -> OFF
++			 * sequence and restoration checks for physically OFF traces. */
+ 			if (trace_was_off) {
+ 				ret = sr_scpi_send(sdi->conn, "C%d:TRA ON", i + 1);
+ 				if (ret != SR_OK)
+@@ -778,7 +795,6 @@
+ 				/* From here on, every path must attempt to restore OFF. */
+ 				sr_info("E11 VDIV CH%d temporary trace ON for VDIV SET.", i + 1);
+ 			}
+-			tolerance = 0.01 * requested;
+ 			g_ascii_formatd(value, sizeof(value), "%.12g", requested);
+ 			g_snprintf(query, sizeof(query), "C%d:VDIV?", i + 1);
+ 			sr_dbg("E11 VDIV CH%d SCPI command: C%d:VDIV %s", i + 1, i + 1, value);
