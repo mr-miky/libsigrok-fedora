@@ -1,6 +1,6 @@
 Name:           libsigrok
 Version:        0.5.2
-Release:        17.15.expHD12Probe14Fix5%{?dist}
+Release:        17.19.expHD12Probe15Fix2Mode%{?dist}
 Summary:        Basic hardware access drivers for logic analyzers
 # Combined GPLv3+ and GPLv2+ and BSD
 # Automatically converted from old format: GPLv3+ - review is highly recommended.
@@ -73,6 +73,8 @@ Patch0065: HD12-Probe14-Fix2-e11-vdiv-off-reject.patch
 Patch0066: HD12-Probe14-Fix3-e11-vdiv-off-success-diagnostic.patch
 Patch0067: HD12-Probe14-Fix4-e11-vdiv-temporary-trace.patch
 Patch0068: HD12-Probe14-Fix5-e11-vdiv-skip-equal.patch
+Patch0069: HD12-Probe15-Fix1-e11-samplerate-get-set-list.patch
+Patch0070: HD12-Probe15-Fix2-e11-buffer-size.patch
 
 BuildRequires:  gcc-c++
 BuildRequires:  glib2-devel

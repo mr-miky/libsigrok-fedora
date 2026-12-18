@@ -1,0 +1,221 @@
+--- a/src/hardware/siglent-sds/api.c
++++ b/src/hardware/siglent-sds/api.c
+@@ -60,6 +60,7 @@
+  */
+ static const uint32_t e11_devopts[] = {
+ 	SR_CONF_SAMPLERATE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
++	SR_CONF_BUFFERSIZE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+ 	SR_CONF_LIMIT_FRAMES | SR_CONF_GET | SR_CONF_SET,
+ 	SR_CONF_TIMEBASE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+ 	SR_CONF_TRIGGER_SOURCE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+@@ -70,6 +71,143 @@
+  * this firmware reads back 100 MSa/s when 200 MSa/s is requested.
+  * 2 GSa/s with one analog channel is panel-verified, SCPI still to be tested.
+  */
++/* Probe15 Fix2: only MDEP setpoints verified over E11 USBTMC. */
++static const uint64_t e11_memory_depths[] = {
++	10000, 100000, 1000000, 10000000,
++};
++
++static const char * const e11_memory_depth_tokens[] = {
++	"10K", "100K", "1M", "10M",
++};
++
++static int e11_read_memory_depth(const struct sr_dev_inst *sdi, uint64_t *depth)
++{
++	char *answer = NULL;
++	int ret = SR_ERR_DATA;
++	size_t i;
++
++	if (sr_scpi_get_string(sdi->conn, "ACQ:MDEP?", &answer) != SR_OK || !answer)
++		goto out;
++	g_strstrip(answer);
++	for (i = 0; i < ARRAY_SIZE(e11_memory_depths); i++) {
++		if (!g_ascii_strcasecmp(answer, e11_memory_depth_tokens[i])) {
++			*depth = e11_memory_depths[i];
++			ret = SR_OK;
++			break;
++		}
++	}
++	if (ret != SR_OK)
++		sr_err("E11 unknown MDEP readback: %s", answer);
++out:
++	g_free(answer);
++	return ret;
++}
++
++/* MDEP changes place the scope in AUTO, and may update its sample rate.
++ * Temporarily run for writes, preserve the user's original STOP/SINGLE
++ * intent, and restore memory settings if a readback check fails.
++ */
++static int e11_set_memory_depth(const struct sr_dev_inst *sdi, size_t index)
++{
++	struct dev_context *devc = sdi->priv;
++	char *trigger_mode = NULL, *trigger_status = NULL, *memory_mode = NULL;
++	char old_depth_token[16];
++	uint64_t initial_depth = 0, actual_depth = 0;
++	double initial_rate = NAN, actual_rate = NAN;
++	int ret = SR_ERR_DATA, restore_ret = SR_OK;
++	int i;
++	gboolean stopped = FALSE, single = FALSE, changed_mode = FALSE;
++	gboolean started = FALSE, memory_touched = FALSE;
++
++	if (devc->e11_active || index >= ARRAY_SIZE(e11_memory_depths))
++		return SR_ERR_NA;
++	if (sr_scpi_get_string(sdi->conn, "TRIG:MODE?", &trigger_mode) != SR_OK || !trigger_mode ||
++		sr_scpi_get_string(sdi->conn, "TRIG:STAT?", &trigger_status) != SR_OK || !trigger_status ||
++		sr_scpi_get_string(sdi->conn, "ACQ:MMAN?", &memory_mode) != SR_OK || !memory_mode ||
++		e11_read_memory_depth(sdi, &initial_depth) != SR_OK ||
++		sr_scpi_get_double(sdi->conn, "ACQ:SRAT?", &initial_rate) != SR_OK ||
++		!isfinite(initial_rate) || initial_rate <= 0)
++		goto out;
++	g_strstrip(trigger_mode);
++	g_strstrip(trigger_status);
++	g_strstrip(memory_mode);
++	stopped = !g_ascii_strcasecmp(trigger_status, "STOP");
++	single = !g_ascii_strncasecmp(trigger_mode, "SING", 4);
++	if (!single && g_ascii_strncasecmp(trigger_mode, "NORM", 4) &&
++		g_ascii_strcasecmp(trigger_mode, "AUTO"))
++		goto out;
++	if (g_ascii_strcasecmp(memory_mode, "AUTO") &&
++		g_ascii_strcasecmp(memory_mode, "FSRATE") &&
++		g_ascii_strcasecmp(memory_mode, "FSR"))
++		goto out;
++	for (i = 0; i < (int)ARRAY_SIZE(e11_memory_depths); i++)
++		if (e11_memory_depths[i] == initial_depth)
++			break;
++	if (i == (int)ARRAY_SIZE(e11_memory_depths))
++		goto out;
++	g_strlcpy(old_depth_token, e11_memory_depth_tokens[i], sizeof(old_depth_token));
++	/* Identical request is a no-op, preserving the existing FSR/AUTO mode. */
++	if (initial_depth == e11_memory_depths[index]) {
++		ret = SR_OK;
++		goto out;
++	}
++	if (single || g_ascii_strncasecmp(trigger_mode, "NORM", 4)) {
++		if (sr_scpi_send(sdi->conn, "TRIG:MODE NORM") != SR_OK)
++			goto out;
++		changed_mode = TRUE;
++	}
++	if (stopped || single) {
++		if (sr_scpi_send(sdi->conn, "TRIG:RUN") != SR_OK)
++			goto out;
++		started = TRUE;
++	}
++	memory_touched = TRUE;
++	/* ACQ:MDEP is rejected/ignored while FSRate is active. */
++	if (sr_scpi_send(sdi->conn, "ACQ:MMAN AUTO") != SR_OK)
++		goto out;
++	if (sr_scpi_send(sdi->conn, "ACQ:MDEP %s", e11_memory_depth_tokens[index]) != SR_OK ||
++		e11_read_memory_depth(sdi, &actual_depth) != SR_OK ||
++		actual_depth != e11_memory_depths[index]) {
++		sr_err("E11 MDEP requested %" PRIu64 " readback %" PRIu64,
++			e11_memory_depths[index], actual_depth);
++		goto out;
++	}
++	if (sr_scpi_get_double(sdi->conn, "ACQ:SRAT?", &actual_rate) != SR_OK ||
++		!isfinite(actual_rate) || actual_rate <= 0)
++		goto out;
++	devc->samplerate = (uint64_t)(actual_rate + 0.5);
++	ret = SR_OK;
++out:
++	if (ret != SR_OK && memory_touched) {
++		if (sr_scpi_send(sdi->conn, "ACQ:MDEP %s", old_depth_token) != SR_OK)
++			restore_ret = SR_ERR_DATA;
++		if (memory_mode && g_ascii_strcasecmp(memory_mode, "AUTO")) {
++			char rate_text[32];
++			g_ascii_formatd(rate_text, sizeof(rate_text), "%.12g", initial_rate);
++			if (sr_scpi_send(sdi->conn, "ACQ:MMAN FSR") != SR_OK ||
++				sr_scpi_send(sdi->conn, "ACQ:SRAT %s", rate_text) != SR_OK)
++				restore_ret = SR_ERR_DATA;
++		}
++	}
++	if (changed_mode && sr_scpi_send(sdi->conn, "TRIG:MODE %s",
++		single ? "SING" : "AUTO") != SR_OK)
++		restore_ret = SR_ERR_DATA;
++	if (stopped && (started || changed_mode) &&
++		sr_scpi_send(sdi->conn, "TRIG:STOP") != SR_OK)
++		restore_ret = SR_ERR_DATA;
++	else if (!stopped && single && started &&
++		sr_scpi_send(sdi->conn, "TRIG:RUN") != SR_OK)
++		restore_ret = SR_ERR_DATA;
++	if (restore_ret != SR_OK) {
++		sr_err("E11 MDEP trigger/memory restoration failed");
++		ret = SR_ERR_DATA;
++	}
++	g_free(trigger_mode);
++	g_free(trigger_status);
++	g_free(memory_mode);
++	return ret;
++}
++
+ static const uint64_t e11_fixed_rates[] = {
+ 	1000000, 2000000, 5000000, 10000000, 20000000,
+ 	50000000, 100000000, 500000000, 1000000000, 2000000000ULL,
+@@ -603,7 +741,8 @@
+ 	devc = sdi->priv;
+ 
+ 	if (devc->model->series->protocol == E11 &&
+-			key != SR_CONF_SAMPLERATE && key != SR_CONF_LIMIT_FRAMES &&
++			key != SR_CONF_SAMPLERATE && key != SR_CONF_BUFFERSIZE &&
++			key != SR_CONF_LIMIT_FRAMES &&
+ 			key != SR_CONF_TIMEBASE && key != SR_CONF_TRIGGER_SOURCE &&
+ 			key != SR_CONF_NUM_HDIV && key != SR_CONF_VDIV && key != SR_CONF_PROBE_FACTOR)
+ 		return SR_ERR_NA;
+@@ -640,6 +779,16 @@
+ 			*data = g_variant_new_string("Screen");
+ 		else if (devc->data_source == DATA_SOURCE_HISTORY)
+ 			*data = g_variant_new_string("History");
++		break;
++	case SR_CONF_BUFFERSIZE:
++		if (devc->model->series->protocol != E11 || cg || devc->e11_active)
++			return SR_ERR_NA;
++		{
++			uint64_t memory_depth;
++			if (e11_read_memory_depth(sdi, &memory_depth) != SR_OK)
++				return SR_ERR_DATA;
++			*data = g_variant_new_uint64(memory_depth);
++		}
+ 		break;
+ 	case SR_CONF_SAMPLERATE:
+ 		/* E11 samplerate is instrument-controlled, not writable by clients.
+@@ -800,6 +949,18 @@
+ 	}
+ 
+ 	if (devc->model->series->protocol == E11) {
++		if (key == SR_CONF_BUFFERSIZE) {
++			int j;
++			uint64_t depth;
++			if (cg || !data || !g_variant_is_of_type(data, G_VARIANT_TYPE_UINT64) ||
++				devc->e11_active)
++				return SR_ERR_ARG;
++			depth = g_variant_get_uint64(data);
++			for (j = 0; j < (int)ARRAY_SIZE(e11_memory_depths); j++)
++				if (depth == e11_memory_depths[j])
++					return e11_set_memory_depth(sdi, j);
++			return SR_ERR_ARG;
++		}
+ 		if (key == SR_CONF_SAMPLERATE) {
+ 			uint64_t rate, limit;
+ 			int ntraces;
+@@ -1194,6 +1355,7 @@
+ 			return SR_OK;
+ 		}
+ 		if (key != SR_CONF_SCAN_OPTIONS && key != SR_CONF_SAMPLERATE &&
++				key != SR_CONF_BUFFERSIZE &&
+ 				key != SR_CONF_TIMEBASE &&
+ 				key != SR_CONF_TRIGGER_SOURCE && key != SR_CONF_VDIV && key != SR_CONF_PROBE_FACTOR &&
+ 				key != SR_CONF_NUM_HDIV)
+@@ -1216,6 +1378,12 @@
+ 			return SR_OK;
+ 		}
+ 		break;
++	case SR_CONF_BUFFERSIZE:
++		if (!devc || devc->model->series->protocol != E11 ||
++			cg || devc->e11_active)
++			return SR_ERR_NA;
++		*data = std_gvar_array_u64(ARRAY_AND_SIZE(e11_memory_depths));
++		return SR_OK;
+ 	case SR_CONF_SAMPLERATE:
+ 		if (devc && devc->model->series->protocol == E11) {
+ 			int ntraces;
